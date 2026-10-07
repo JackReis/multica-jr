@@ -53,7 +53,8 @@ services:
       retries: 5
 
   backend:
-    image: ${MULTICA_BACKEND_IMAGE:-ghcr.io/multica-ai/multica-backend}:${MULTICA_IMAGE_TAG:-latest}
+    # AEGI-324 2026-10-07: pinned to the running image digest (was floating :latest). Bump deliberately.
+    image: ${MULTICA_BACKEND_IMAGE:-ghcr.io/multica-ai/multica-backend}:${MULTICA_IMAGE_TAG:-latest}@sha256:37d84b685068f073b09d624eeabbb95df97df3878233f03b14f350210e101de4
     depends_on:
       postgres:
         condition: service_healthy
@@ -203,7 +204,8 @@ services:
     restart: unless-stopped
 
   frontend:
-    image: ${MULTICA_WEB_IMAGE:-ghcr.io/multica-ai/multica-web}:${MULTICA_IMAGE_TAG:-latest}
+    # AEGI-324 2026-10-07: pinned to the running image digest (was floating :latest). Bump deliberately.
+    image: ${MULTICA_WEB_IMAGE:-ghcr.io/multica-ai/multica-web}:${MULTICA_IMAGE_TAG:-latest}@sha256:bf2ad41369cb1b37a0b62ae6ac8fd62a8e23636332f716bc579399ca725086f5
     depends_on:
       - backend
     ports:
