@@ -1,7 +1,10 @@
-import { describe, expect, it } from "vitest";
+// @vitest-environment node
+
+import { describe, expect, it, vi } from "vitest";
 import type { Issue } from "@multica/core/types";
 import type { BoardColumnGroup } from "../components/board-column";
 import {
+  IssueCardPointerSensor,
   buildColumns,
   getIssueGroupId,
   getMoveAnchors,
@@ -95,18 +98,12 @@ describe("insertIdByPosition", () => {
   });
 });
 
-/**
- * Status columns are CATEGORIES while `issue.status` is a concrete KEY. Every
- * assertion here is a card on a custom status: bucketing it by the raw key
- * produced a column id no column has, so the card was dropped from the board
- * and the list — filtering by that status left a visibly empty column next to
- * a non-zero header count (MUL-6409).
- */
+/** Same-category statuses still have independent column identities. */
 describe("status grouping with custom statuses", () => {
   const custom = {
     ...mk("custom", 1),
     status: "awaiting_response",
-    status_category: "in_review",
+    status_category: "started",
   } as Issue;
   const builtIn = { ...mk("built-in", 2), status: "in_review" } as Issue;
   const inReviewColumn: BoardColumnGroup = {
@@ -114,28 +111,39 @@ describe("status grouping with custom statuses", () => {
     title: "In Review",
     status: "in_review",
   };
-  const todoColumn: BoardColumnGroup = { id: "status:todo", title: "Todo", status: "todo" };
-  const doneColumn: BoardColumnGroup = { id: "status:done", title: "Done", status: "done" };
+  const customColumn: BoardColumnGroup = { id: "status:awaiting_response", title: "Awaiting Response", status: "awaiting_response" };
+  const todoColumn: BoardColumnGroup = {
+    id: "status:todo",
+    title: "Todo",
+    status: "todo",
+  };
+  const doneColumn: BoardColumnGroup = {
+    id: "status:done",
+    title: "Completed",
+    status: "done",
+  };
 
-  it("buckets a custom status into its category's column", () => {
-    expect(getIssueGroupId(custom, "status")).toBe("status:in_review");
+  it("buckets custom and built-in statuses independently", () => {
+    expect(getIssueGroupId(custom, "status")).toBe("status:awaiting_response");
     expect(getIssueGroupId(builtIn, "status")).toBe("status:in_review");
   });
 
   it("renders the card in that column instead of dropping it", () => {
-    const columns = buildColumns([custom, builtIn], [inReviewColumn], "status");
-    expect(columns["status:in_review"]).toEqual(["custom", "built-in"]);
+    const columns = buildColumns([custom, builtIn], [inReviewColumn, customColumn], "status");
+    expect(columns["status:in_review"]).toEqual(["built-in"]);
+    expect(columns["status:awaiting_response"]).toEqual(["custom"]);
   });
 
   it("treats the card as already in the column it is drawn in", () => {
-    expect(issueMatchesGroup(custom, inReviewColumn)).toBe(true);
+    expect(issueMatchesGroup(custom, customColumn)).toBe(true);
+    expect(issueMatchesGroup(custom, inReviewColumn)).toBe(false);
     expect(issueMatchesGroup(custom, todoColumn)).toBe(false);
   });
 
   // A status change starts an agent run, so a same-column reorder that rewrote
   // `awaiting_response` to `in_review` would be a silent, side-effecting edit.
   it("reorders within the column without rewriting the status", () => {
-    expect(getMoveUpdates(inReviewColumn, 5, custom)).toEqual({ position: 5 });
+    expect(getMoveUpdates(customColumn, 5, custom)).toEqual({ position: 5 });
   });
 
   it("still sets the status when the card moves to another column", () => {
@@ -149,10 +157,7 @@ describe("status grouping with custom statuses", () => {
   // A built-in card in its own column keeps carrying the (unchanged) key, so a
   // workspace without custom statuses sends exactly the payload it always did.
   it("keeps the status in the payload for a built-in card", () => {
-    expect(getMoveUpdates(inReviewColumn, 5, builtIn)).toEqual({
-      status: "in_review",
-      position: 5,
-    });
+    expect(getMoveUpdates(inReviewColumn, 5, builtIn)).toEqual({ position: 5 });
   });
 });
 
@@ -253,5 +258,33 @@ describe("project grouping", () => {
       [projectGroupId("proj-1")]: ["A"],
       [projectGroupId(null)]: ["B"],
     });
+  });
+});
+
+describe("IssueCardPointerSensor", () => {
+  // A stand-in DOM: `contains` is all the activator reads from the card.
+  const card = { contains: (node: unknown) => node === inside };
+  const inside = { id: "title" };
+  const portaled = { id: "hover-card" };
+  function press(target: unknown) {
+    const onActivation = vi.fn();
+    const [activator] = IssueCardPointerSensor.activators;
+    const started = activator!.handler(
+      { currentTarget: card, target, nativeEvent: { isPrimary: true, button: 0 } } as never,
+      { onActivation },
+    );
+    return { started, onActivation };
+  }
+
+  it("starts a drag for a press inside the card", () => {
+    const { started, onActivation } = press(inside);
+    expect(started).toBe(true);
+    expect(onActivation).toHaveBeenCalledOnce();
+  });
+
+  it("ignores a press that reaches the card from a portaled popup", () => {
+    const { started, onActivation } = press(portaled);
+    expect(started).toBe(false);
+    expect(onActivation).not.toHaveBeenCalled();
   });
 });

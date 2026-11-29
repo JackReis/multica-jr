@@ -3,7 +3,12 @@
 import { useCallback, useEffect, useRef, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { getApi } from "../api";
-import { ApiError } from "../api/client";
+import {
+  ACCESS_NOT_ALLOWED_CODE,
+  ApiError,
+  isAccessNotAllowedError,
+  type SessionEndReason,
+} from "../api/client";
 import { useAuthStore } from "../auth";
 import {
   captureSignupSource,
@@ -11,6 +16,7 @@ import {
   initAnalytics,
 } from "../analytics";
 import { configStore } from "../config";
+import { normalizeCommandURL } from "../runtimes/commands";
 import { workspaceListOptions } from "../workspace/queries";
 import { createLogger } from "../logger";
 import { clearClientSessionData } from "./session-cleanup";
@@ -56,9 +62,11 @@ export function AuthInitializer({
     if (configLoadedRef.current) return Promise.resolve(true);
     if (configRequestRef.current) return configRequestRef.current;
 
+    configStore.getState().setDaemonConfigStatus("loading");
     const request = getApi()
       .getConfig()
       .then((cfg) => {
+        configStore.getState().setAttachmentPublicUrl(cfg.attachment_public_url);
         if (cfg.cdn_domain) {
           configStore.getState().setCdnConfig({
             cdnDomain: cfg.cdn_domain,
@@ -75,9 +83,17 @@ export function AuthInitializer({
           // Absent/false on the managed cloud and older servers → section hidden.
           vcsIntegrationAvailable: cfg.vcs_integration_available === true,
         });
+        // Legacy servers only publish both URLs for self-host. Explicit unknown
+        // or malformed targets stay closed, and absent URLs never imply Cloud.
+        const daemonSetupTarget = cfg.daemon_setup_target ?? (
+          normalizeCommandURL(cfg.daemon_server_url) && normalizeCommandURL(cfg.daemon_app_url)
+            ? "self_host"
+            : "unknown"
+        );
         configStore.getState().setDaemonConfig({
           daemonServerUrl: cfg.daemon_server_url,
           daemonAppUrl: cfg.daemon_app_url,
+          daemonSetupTarget,
         });
         configStore.getState().setFeatureFlags(cfg.feature_flags);
         configStore.getState().setServerVersion(cfg.server_version);
@@ -91,9 +107,27 @@ export function AuthInitializer({
         // the persistence contract explicitly.
         configStore
           .getState()
+          .setWebhookPayloadConditionsSupported(
+            cfg.webhook_payload_conditions_supported === true,
+          );
+        configStore
+          .getState()
           .setAgentConversationStartersSupported(
             cfg.agent_conversation_starters_supported === true,
           );
+        configStore
+          .getState()
+          .setIssueCreatePropertiesSupported(
+            cfg.issue_create_properties_supported === true,
+          );
+        // Older servers delete a comment's replies with it; promise nothing
+        // about replies unless the server declares otherwise.
+        configStore
+          .getState()
+          .setCommentDeleteKeepRepliesSupported(
+            cfg.comment_delete_keep_replies_supported === true,
+          );
+        configStore.getState().setThemeStoreEnabled(cfg.theme_store_enabled === true);
         if (cfg.posthog_key) {
           initAnalytics({
             key: cfg.posthog_key,
@@ -105,7 +139,10 @@ export function AuthInitializer({
         configLoadedRef.current = true;
         return true;
       })
-      .catch(() => false)
+      .catch(() => {
+        configStore.getState().setDaemonConfigStatus("error");
+        return false;
+      })
       .finally(() => {
         configRequestRef.current = null;
       });
@@ -206,6 +243,7 @@ export function AuthInitializer({
         isLoading: false,
         status: "authenticated",
         expired: false,
+        accessNotAllowed: false,
       });
       identifyAnalytics(user.id, { email: user.email, name: user.name });
       if (authRecoveryPendingRef.current) {
@@ -216,14 +254,14 @@ export function AuthInitializer({
       }
     };
 
-    const rejectSession = () => {
+    const rejectSession = (reason?: SessionEndReason) => {
       settled = true;
       window.removeEventListener("online", retryNow);
       if (retryTimer !== undefined) clearTimeout(retryTimer);
       // One teardown for every dead session, whether it died at boot or
       // under a running shell. The api client's 401 hook has normally run
       // this already by the time we get here; the action is idempotent.
-      useAuthStore.getState().sessionExpired();
+      useAuthStore.getState().sessionExpired(reason);
     };
 
     const scheduleRetry = (attempt: () => Promise<void>) => {
@@ -244,6 +282,12 @@ export function AuthInitializer({
         if (cancelled) return;
         if (err instanceof ApiError && err.status === 401) {
           rejectSession();
+          return;
+        }
+        // A valid credential the instance's access allowlist refuses will be
+        // refused on every retry; end the session instead of recovering.
+        if (isAccessNotAllowedError(err)) {
+          rejectSession(ACCESS_NOT_ALLOWED_CODE);
           return;
         }
         // Workspace consumers observe this query directly. React Query owns
@@ -275,6 +319,12 @@ export function AuthInitializer({
         if (cancelled) return;
         if (err instanceof ApiError && err.status === 401) {
           rejectSession();
+          return;
+        }
+        // A valid credential the instance's access allowlist refuses will be
+        // refused on every retry; end the session instead of recovering.
+        if (isAccessNotAllowedError(err)) {
+          rejectSession(ACCESS_NOT_ALLOWED_CODE);
           return;
         }
 
