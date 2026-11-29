@@ -46,18 +46,28 @@ type TimelineEntry struct {
 	ResolvedByType *string              `json:"resolved_by_type,omitempty"`
 	ResolvedByID   *string              `json:"resolved_by_id,omitempty"`
 	SourceTaskID   *string              `json:"source_task_id,omitempty"`
+	// Set only on a tombstone: a comment deleted while it still had replies.
+	DeletedAt *string `json:"deleted_at,omitempty"`
+	// Supplements lists every running turn this comment steered; the single
+	// supplement_* fields mirror the first receipt for older clients.
+	Supplements             []CommentSupplementResponse `json:"supplements,omitempty"`
+	SupplementTaskID        string                      `json:"supplement_task_id,omitempty"`
+	SupplementStatus        string                      `json:"supplement_status,omitempty"`
+	SupplementFailureReason *string                     `json:"supplement_failure_reason,omitempty"`
+	SupplementDeliveredAt   *string                     `json:"supplement_delivered_at,omitempty"`
 }
 
 // timelineHardCap bounds the per-issue timeline payload. Sized as a defensive
 // safety net, not a UX page window: see commentHardCap in comment.go for the
-// data-shape rationale (#1929).
-const timelineHardCap = 2000
+// data-shape rationale (#1929). A variable only so the cap tests can shrink it,
+// like commentHardCap; nothing outside tests assigns it.
+var timelineHardCap = 2000
 
 // timelineProbeLimit reads one row past the cap so "we hit the cap" can be
 // distinguished from "the issue happens to have exactly timelineHardCap rows".
 // Without the probe row an issue sitting exactly on the boundary would report a
 // complete timeline as truncated and pay a needless ancestor-backfill query.
-const timelineProbeLimit = timelineHardCap + 1
+func timelineProbeLimit() int32 { return int32(timelineHardCap) + 1 }
 
 // Truncation is signalled with a response header rather than a body field
 // because the unpaginated response is a bare JSON array (TimelineEntriesSchema =
@@ -154,7 +164,7 @@ func (h *Handler) ListTimeline(w http.ResponseWriter, r *http.Request) {
 	comments, err := h.Queries.ListCommentsForIssue(ctx, db.ListCommentsForIssueParams{
 		IssueID:     issue.ID,
 		WorkspaceID: issue.WorkspaceID,
-		Limit:       timelineProbeLimit,
+		Limit:       timelineProbeLimit(),
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list comments")
@@ -162,7 +172,7 @@ func (h *Handler) ListTimeline(w http.ResponseWriter, r *http.Request) {
 	}
 	activities, err := h.Queries.ListActivitiesForIssue(ctx, db.ListActivitiesForIssueParams{
 		IssueID: issue.ID,
-		Limit:   timelineProbeLimit,
+		Limit:   timelineProbeLimit(),
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to list activities")
@@ -209,6 +219,25 @@ func (h *Handler) ListTimeline(w http.ResponseWriter, r *http.Request) {
 
 	if kinds := truncatedKinds(commentsTruncated, activitiesTruncated); kinds != "" {
 		w.Header().Set(HeaderTimelineTruncated, kinds)
+	}
+
+	// Reading this issue does not mean reading every issue its activity names:
+	// a duplicate mark points at an issue that may sit in a private project.
+	hidden, ok := h.requestHiddenProjects(w, r, uuidToString(issue.WorkspaceID))
+	if !ok {
+		return
+	}
+	actions := make([]string, len(activities))
+	details := make([][]byte, len(activities))
+	for i, a := range activities {
+		actions[i], details[i] = a.Action, a.Details
+	}
+	if err := h.redactHiddenActivityRefs(r, hidden, actions, details); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list activities")
+		return
+	}
+	for i := range activities {
+		activities[i].Details = details[i]
 	}
 
 	entries := h.mergeTimeline(r, comments, activities, !wantWrapped)
@@ -280,6 +309,7 @@ func (h *Handler) commentsToEntries(r *http.Request, comments []db.Comment) []Ti
 	}
 	reactions := h.groupReactions(r, ids)
 	attachments := h.groupAttachments(r, ids)
+	supplements := h.listCommentSupplements(r.Context(), comments[0].WorkspaceID, ids)
 
 	out := make([]TimelineEntry, len(comments))
 	for i, c := range comments {
@@ -305,6 +335,14 @@ func (h *Handler) commentsToEntries(r *http.Request, comments []db.Comment) []Ti
 			ResolvedByType: textToPtr(c.ResolvedByType),
 			ResolvedByID:   uuidToPtr(c.ResolvedByID),
 			SourceTaskID:   uuidToPtr(c.SourceTaskID),
+			DeletedAt:      timestampToPtr(c.DeletedAt),
+		}
+		if receipts := supplements[cid]; len(receipts) > 0 {
+			out[i].Supplements = receipts
+			out[i].SupplementTaskID = receipts[0].TaskID
+			out[i].SupplementStatus = receipts[0].Status
+			out[i].SupplementFailureReason = receipts[0].FailureReason
+			out[i].SupplementDeliveredAt = receipts[0].DeliveredAt
 		}
 	}
 	return out
@@ -385,73 +423,17 @@ type AssigneeFrequencyEntry struct {
 	Frequency    int64  `json:"frequency"`
 }
 
-// GetAssigneeFrequency returns assignee usage frequency for the current user,
-// combining data from assignee change activities and initial issue assignments.
+// GetAssigneeFrequency always returns an empty list (MUL-9724).
+//
+// Current clients rank the assignee picker from a local FIFO history and no
+// longer call this endpoint. Only clients from before that change still do;
+// they parse an empty list fine and fall back to their default ordering. The
+// route, auth and response shape stay so those clients keep working, but the
+// handler no longer runs the per-user frequency queries, which were expensive
+// on activity_log. Drop the route once no old client calls it.
 func (h *Handler) GetAssigneeFrequency(w http.ResponseWriter, r *http.Request) {
-	userID, ok := requireUserID(w, r)
-	if !ok {
+	if _, ok := requireUserID(w, r); !ok {
 		return
 	}
-	workspaceID := h.resolveWorkspaceID(r)
-
-	// Aggregate frequency from both data sources.
-	freq := map[string]int64{} // key: "type:id"
-
-	// Source 1: assignee_changed activities by this user.
-	activityCounts, err := h.Queries.CountAssigneeChangesByActor(r.Context(), db.CountAssigneeChangesByActorParams{
-		WorkspaceID: parseUUID(workspaceID),
-		ActorID:     parseUUID(userID),
-	})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to get assignee frequency")
-		return
-	}
-	for _, row := range activityCounts {
-		aType, _ := row.AssigneeType.(string)
-		aID, _ := row.AssigneeID.(string)
-		if aType != "" && aID != "" {
-			freq[aType+":"+aID] += row.Frequency
-		}
-	}
-
-	// Source 2: issues created by this user with an assignee.
-	issueCounts, err := h.Queries.CountCreatedIssueAssignees(r.Context(), db.CountCreatedIssueAssigneesParams{
-		WorkspaceID: parseUUID(workspaceID),
-		CreatorID:   parseUUID(userID),
-	})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to get assignee frequency")
-		return
-	}
-	for _, row := range issueCounts {
-		if !row.AssigneeType.Valid || !row.AssigneeID.Valid {
-			continue
-		}
-		key := row.AssigneeType.String + ":" + uuidToString(row.AssigneeID)
-		freq[key] += row.Frequency
-	}
-
-	// Build sorted response.
-	result := make([]AssigneeFrequencyEntry, 0, len(freq))
-	for key, count := range freq {
-		// Split "type:id" — type is always "member" or "agent" (no colons).
-		var aType, aID string
-		for i := 0; i < len(key); i++ {
-			if key[i] == ':' {
-				aType = key[:i]
-				aID = key[i+1:]
-				break
-			}
-		}
-		result = append(result, AssigneeFrequencyEntry{
-			AssigneeType: aType,
-			AssigneeID:   aID,
-			Frequency:    count,
-		})
-	}
-	sort.Slice(result, func(i, j int) bool {
-		return result[i].Frequency > result[j].Frequency
-	})
-
-	writeJSON(w, http.StatusOK, result)
+	writeJSON(w, http.StatusOK, []AssigneeFrequencyEntry{})
 }

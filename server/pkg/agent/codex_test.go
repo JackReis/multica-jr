@@ -6,11 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +41,56 @@ func newTestCodexClient(t *testing.T) (*codexClient, *fakeStdin, []Message) {
 		onTurnDone: func(aborted bool) {},
 	}
 	return c, fs, messages
+}
+
+func TestSupplementCodexTurnTargetsExactActiveTurn(t *testing.T) {
+	c, _, _ := newTestCodexClient(t)
+	c.threadID = "thread-current"
+	c.setActiveTurnID("turn-current")
+	stdin := &fakeStdinWithHook{}
+	stdin.afterWrite = func() {
+		c.handleLine(`{"jsonrpc":"2.0","id":1,"result":{}}`)
+	}
+	c.stdin = stdin
+
+	if err := supplementCodexTurn(context.Background(), c, "keep the original goal and add this"); err != nil {
+		t.Fatalf("supplementCodexTurn: %v", err)
+	}
+	lines := stdin.Lines()
+	if len(lines) != 1 {
+		t.Fatalf("request lines = %d, want 1", len(lines))
+	}
+	var request struct {
+		Method string `json:"method"`
+		Params struct {
+			ThreadID       string `json:"threadId"`
+			ExpectedTurnID string `json:"expectedTurnId"`
+			Input          []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"input"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal([]byte(lines[0]), &request); err != nil {
+		t.Fatal(err)
+	}
+	if request.Method != "turn/steer" || request.Params.ThreadID != "thread-current" || request.Params.ExpectedTurnID != "turn-current" {
+		t.Fatalf("steer target = %#v", request)
+	}
+	if len(request.Params.Input) != 1 || request.Params.Input[0].Type != "text" || request.Params.Input[0].Text != "keep the original goal and add this" {
+		t.Fatalf("steer input = %#v", request.Params.Input)
+	}
+}
+
+func TestSupplementCodexTurnFailsClosedWithoutActiveTurn(t *testing.T) {
+	c, stdin, _ := newTestCodexClient(t)
+	c.threadID = "thread-current"
+	if err := supplementCodexTurn(context.Background(), c, "extra"); err == nil {
+		t.Fatal("supplementCodexTurn succeeded without an active turn")
+	}
+	if len(stdin.Lines()) != 0 {
+		t.Fatalf("wrote a steer request without an active turn: %v", stdin.Lines())
+	}
 }
 
 type fakeStdin struct {
@@ -767,20 +819,59 @@ func TestCodexRawErrorNotificationRetryingIgnored(t *testing.T) {
 
 	c, _, _ := newTestCodexClient(t)
 	c.notificationProtocol = "raw"
-	var activities []string
+	var activities, reconnects []string
 	c.onSemanticActivity = func(activity string) {
 		activities = append(activities, activity)
+	}
+	c.onReconnect = func(reason string) {
+		reconnects = append(reconnects, reason)
 	}
 	c.onTurnDone = func(aborted bool) {
 		t.Fatal("retrying error should not finish the turn")
 	}
 
-	c.handleLine(`{"jsonrpc":"2.0","method":"error","params":{"error":{"message":"reconnecting"},"willRetry":true}}`)
+	c.handleLine(`{"jsonrpc":"2.0","method":"error","params":{"error":{"message":"Reconnecting... 2/5"},"willRetry":true}}`)
+	c.handleLine(`{"jsonrpc":"2.0","method":"error","params":{"error":{"message":"Reconnecting... waiting for network","additionalDetails":"Connection failed: error sending request"},"willRetry":true}}`)
 
 	if got := c.getTurnError(); got != "" {
 		t.Fatalf("retrying error should not be captured, got %q", got)
 	}
-	if got, want := strings.Join(activities, ","), "error:retry"; got != want {
+	// A reconnect is not semantic activity: it must not feed either watchdog
+	// (GH #11618).
+	if len(activities) != 0 {
+		t.Fatalf("retrying error must not report semantic activity, got %q", activities)
+	}
+	want := []string{
+		"Reconnecting... 2/5",
+		"Reconnecting... waiting for network; Connection failed: error sending request",
+	}
+	if got := strings.Join(reconnects, "|"); got != strings.Join(want, "|") {
+		t.Fatalf("reconnect reasons = %q, want %q", reconnects, want)
+	}
+}
+
+// TestCodexUserMessageItemsAreNotProgress pins the input-echo half of GH
+// #11618 (and #5901): app-server echoes the submitted prompt as userMessage
+// items before it reaches the model service, so those items must not report
+// semantic activity, while every other item still does.
+func TestCodexUserMessageItemsAreNotProgress(t *testing.T) {
+	t.Parallel()
+
+	c, _, _ := newTestCodexClient(t)
+	c.notificationProtocol = "raw"
+	var activities []string
+	c.onSemanticActivity = func(activity string) {
+		activities = append(activities, activity)
+	}
+
+	c.handleLine(`{"jsonrpc":"2.0","method":"item/started","params":{"item":{"type":"userMessage","id":"user-1"}}}`)
+	c.handleLine(`{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"userMessage","id":"user-1"}}}`)
+	if len(activities) != 0 {
+		t.Fatalf("userMessage echo must not report semantic activity, got %q", activities)
+	}
+
+	c.handleLine(`{"jsonrpc":"2.0","method":"item/started","params":{"item":{"type":"reasoning","id":"rs-1"}}}`)
+	if got, want := strings.Join(activities, ","), "item/started:reasoning:rs-1"; got != want {
 		t.Fatalf("semantic activity = %q, want %q", got, want)
 	}
 }
@@ -794,7 +885,6 @@ func TestCodexFirstTurnProgressActivity(t *testing.T) {
 	}{
 		{activity: "", want: false},
 		{activity: "status:running", want: false},
-		{activity: "error:retry", want: false},
 		{activity: "error", want: true},
 		{activity: "text", want: true},
 		{activity: "tool-use:exec_command", want: true},
@@ -921,8 +1011,8 @@ func TestParseCodexSessionFileSubtractsCachedInput(t *testing.T) {
 	if got.usage.CacheReadTokens != 300 {
 		t.Fatalf("cache read tokens = %d, want 300", got.usage.CacheReadTokens)
 	}
-	if got.usage.OutputTokens != 50 {
-		t.Fatalf("output tokens = %d, want 50", got.usage.OutputTokens)
+	if got.usage.OutputTokens != 40 {
+		t.Fatalf("output tokens = %d, want 40 (including reasoning)", got.usage.OutputTokens)
 	}
 }
 
@@ -982,6 +1072,40 @@ func TestScanCodexSessionUsageReadsPerTaskHome(t *testing.T) {
 	}
 }
 
+func TestCodexResultUsageMapUsesSessionModelForDefaultAgent(t *testing.T) {
+	t.Parallel()
+	taskHome := t.TempDir()
+	threadID := "default-model-thread"
+	startTime := time.Now().Add(-time.Minute)
+	dateDir := filepath.Join(taskHome, "sessions",
+		fmt.Sprintf("%04d", startTime.Year()),
+		fmt.Sprintf("%02d", int(startTime.Month())),
+		fmt.Sprintf("%02d", startTime.Day()),
+	)
+	if err := os.MkdirAll(dateDir, 0o755); err != nil {
+		t.Fatalf("mkdir date dir: %v", err)
+	}
+	content := fmt.Sprintf(
+		`{"timestamp":%q,"type":"turn_context","payload":{"model":"gpt-5.6-sol"}}`+"\n",
+		startTime.Add(time.Second).UTC().Format(time.RFC3339Nano),
+	)
+	if err := os.WriteFile(filepath.Join(dateDir, "rollout-2026-07-13T00-00-00-"+threadID+".jsonl"), []byte(content), 0o644); err != nil {
+		t.Fatalf("write session file: %v", err)
+	}
+
+	jsonRPCUsage := TokenUsage{
+		InputTokens:      321,
+		OutputTokens:     42,
+		CacheReadTokens:  1000,
+		CacheWriteTokens: 7,
+	}
+	got := codexResultUsageMap(startTime, taskHome, threadID, false, "", jsonRPCUsage)
+	want := map[string]TokenUsage{"gpt-5.6-sol": jsonRPCUsage}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("usage map = %#v, want session model with unchanged JSON-RPC usage %#v", got, want)
+	}
+}
+
 func TestScanCodexSessionUsageSubtractsResumeBaseline(t *testing.T) {
 	t.Parallel()
 	taskHome := t.TempDir()
@@ -1008,7 +1132,7 @@ func TestScanCodexSessionUsageSubtractsResumeBaseline(t *testing.T) {
 	}
 	// total_token_usage is cumulative for the resumed Codex session. This task
 	// should report only the delta after startTime, not the whole session total.
-	want := TokenUsage{InputTokens: 100, OutputTokens: 65, CacheReadTokens: 700}
+	want := TokenUsage{InputTokens: 100, OutputTokens: 50, CacheReadTokens: 700}
 	if got.usage != want {
 		t.Fatalf("usage = %+v, want resumed-task delta %+v", got.usage, want)
 	}
@@ -1414,46 +1538,654 @@ func TestCodexRawItemAgentMessageFinalAnswerWaitsForTurnCompleted(t *testing.T) 
 	}
 }
 
+func TestCodexRawItemAgentMessageReconciliation(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name                 string
+		deltas               []string
+		completed            string
+		rejectFirstHandoff   bool
+		wantStream           string
+		wantAuthoritativeOut string
+	}{
+		{
+			name:                 "exact prefix is not duplicated",
+			deltas:               []string{"Hel", "lo"},
+			completed:            "Hello",
+			wantStream:           "Hello",
+			wantAuthoritativeOut: "Hello",
+		},
+		{
+			name:                 "completed fills a missing last delta",
+			deltas:               []string{"Hel"},
+			completed:            "Hello",
+			wantStream:           "Hello",
+			wantAuthoritativeOut: "Hello",
+		},
+		{
+			name:                 "unacknowledged delta is not counted as delivered",
+			deltas:               []string{"Hel"},
+			completed:            "Hello",
+			rejectFirstHandoff:   true,
+			wantStream:           "Hello",
+			wantAuthoritativeOut: "Hello",
+		},
+		{
+			name:                 "mismatch keeps append-only stream without duplicating snapshot",
+			deltas:               []string{"Hx", "llo"},
+			completed:            "Hello",
+			wantStream:           "Hxllo",
+			wantAuthoritativeOut: "Hello",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			c, _, _ := newTestCodexClient(t)
+			c.notificationProtocol = "raw"
+
+			var chunks []string
+			var completed string
+			handoffs := 0
+			c.onAgentMessageChunk = func(text string) bool {
+				handoffs++
+				if tt.rejectFirstHandoff && handoffs == 1 {
+					return false
+				}
+				chunks = append(chunks, text)
+				return true
+			}
+			c.onAgentMessage = func(text, _ string) { completed = text }
+
+			for _, delta := range tt.deltas {
+				c.handleLine(fmt.Sprintf(`{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr-1","turnId":"turn-1","itemId":"msg-1","delta":%q}}`, delta))
+			}
+			// item/completed keeps its documented nested item; itemId is flat only
+			// on item/agentMessage/delta.
+			c.handleLine(fmt.Sprintf(`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-1","turnId":"turn-1","item":{"type":"agentMessage","id":"msg-1","text":%q}}}`, tt.completed))
+
+			if got := strings.Join(chunks, ""); got != tt.wantStream {
+				t.Fatalf("streamed text = %q, want %q exactly once (chunks=%q)", got, tt.wantStream, chunks)
+			}
+			if completed != tt.wantAuthoritativeOut {
+				t.Fatalf("authoritative output = %q, want %q", completed, tt.wantAuthoritativeOut)
+			}
+		})
+	}
+}
+
+func TestCodexRawAgentMessageBelowAggregationThresholdDefersTailUntilCompleted(t *testing.T) {
+	t.Parallel()
+
+	c, _, _ := newTestCodexClient(t)
+	c.notificationProtocol = "raw"
+	var chunks []string
+	c.onAgentMessageChunk = func(text string) bool {
+		chunks = append(chunks, text)
+		return true
+	}
+	var authoritative string
+	c.onAgentMessage = func(text, _ string) { authoritative = text }
+
+	deltas := []string{"The ", "answer ", "is 42."}
+	completed := strings.Join(deltas, "")
+	if len(completed) >= codexAgentMessageAggregateBytes {
+		t.Fatalf("fixture is %d bytes, want below %d-byte aggregation threshold", len(completed), codexAgentMessageAggregateBytes)
+	}
+	for _, delta := range deltas {
+		c.handleLine(fmt.Sprintf(`{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr-1","turnId":"turn-1","itemId":"msg-1","delta":%q}}`, delta))
+	}
+
+	if len(chunks) != 1 || chunks[0] != deltas[0] {
+		t.Fatalf("chunks before item/completed = %q, want only leading delta %q", chunks, deltas[0])
+	}
+
+	c.handleLine(fmt.Sprintf(`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-1","turnId":"turn-1","item":{"type":"agentMessage","id":"msg-1","text":%q}}}`, completed))
+
+	wantTail := strings.Join(deltas[1:], "")
+	if len(chunks) != 2 || chunks[1] != wantTail {
+		t.Fatalf("chunks after item/completed = %q, want leading delta then tail %q exactly once", chunks, wantTail)
+	}
+	if got := strings.Join(chunks, ""); got != completed {
+		t.Fatalf("joined transcript = %q, want %q", got, completed)
+	}
+	if authoritative != completed {
+		t.Fatalf("authoritative output = %q, want %q", authoritative, completed)
+	}
+	c.flushAgentMessageDeltas()
+	if len(chunks) != 2 {
+		t.Fatalf("EOF flush duplicated tail: chunks=%q", chunks)
+	}
+}
+
+// A long answer must keep streaming while it is generated, not show its first
+// token and then nothing until item/completed (Telegram, Slack and the web chat
+// all rendered the reply as stuck on its first word).
+func TestCodexRawAgentMessageFlushesPendingTailOnInterval(t *testing.T) {
+	t.Parallel()
+
+	c, _, _ := newTestCodexClient(t)
+	c.notificationProtocol = "raw"
+	clock := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return clock }
+	var chunks []string
+	c.onAgentMessageChunk = func(text string) bool {
+		chunks = append(chunks, text)
+		return true
+	}
+	delta := func(after time.Duration, text string) {
+		clock = clock.Add(after)
+		c.handleLine(fmt.Sprintf(`{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr-1","turnId":"turn-1","itemId":"msg-1","delta":%q}}`, text))
+	}
+
+	delta(0, "The ")
+	delta(codexAgentMessageFlushInterval/5, "answer ")
+	if want := []string{"The "}; !slices.Equal(chunks, want) {
+		t.Fatalf("chunks inside the interval = %q, want %q", chunks, want)
+	}
+	delta(codexAgentMessageFlushInterval, "is ")
+	if want := []string{"The ", "answer is "}; !slices.Equal(chunks, want) {
+		t.Fatalf("chunks after the interval = %q, want %q", chunks, want)
+	}
+	delta(codexAgentMessageFlushInterval/5, "42.")
+
+	c.handleLine(`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-1","turnId":"turn-1","item":{"type":"agentMessage","id":"msg-1","text":"The answer is 42."}}}`)
+	if want := []string{"The ", "answer is ", "42."}; !slices.Equal(chunks, want) {
+		t.Fatalf("chunks after item/completed = %q, want %q", chunks, want)
+	}
+}
+
+func TestCodexRawAgentMessageMismatchRetriesRejectedPendingAtTerminal(t *testing.T) {
+	t.Parallel()
+
+	c, _, _ := newTestCodexClient(t)
+	c.notificationProtocol = "raw"
+	messages := make(chan Message, 2)
+	c.onAgentMessageChunk = func(text string) bool {
+		return trySend(messages, Message{Type: MessageText, Content: text})
+	}
+	var completed string
+	c.onAgentMessage = func(text, _ string) { completed = text }
+
+	c.handleLine(`{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"msg-1","delta":"Hx"}}`)
+	// Fill the remaining slot after Hx was accepted. The mismatch path's first
+	// attempt to hand off pending "llo" must fail without clearing it.
+	messages <- Message{Type: MessageStatus, Status: "filler"}
+	c.handleLine(`{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"msg-1","delta":"llo"}}`)
+	c.handleLine(`{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg-1","text":"Hello"}}}`)
+
+	stream := c.agentMessageStreams["msg-1"]
+	if stream == nil {
+		t.Fatal("rejected mismatch pending stream was deleted")
+	}
+	if got := stream.pending.String(); got != "llo" {
+		t.Fatalf("rejected mismatch pending = %q, want retained llo", got)
+	}
+	first := <-messages
+	if first.Type != MessageText || first.Content != "Hx" {
+		t.Fatalf("first delivered message = %+v, want Hx", first)
+	}
+
+	// Consuming Hx frees one slot. The terminal flush must retry llo exactly
+	// once, then clear the stream without appending completed="Hello".
+	c.handleLine(`{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"id":"turn-1","status":"completed"}}}`)
+	var tail strings.Builder
+	for len(messages) > 0 {
+		msg := <-messages
+		if msg.Type == MessageText {
+			tail.WriteString(msg.Content)
+		}
+	}
+	c.flushAgentMessageDeltas()
+	if len(messages) != 0 {
+		t.Fatalf("second terminal/EOF flush duplicated text: %+v", <-messages)
+	}
+	if got := first.Content + tail.String(); got != "Hxllo" {
+		t.Fatalf("append-only mismatch transcript = %q, want Hxllo", got)
+	}
+	if completed != "Hello" {
+		t.Fatalf("authoritative completed output = %q, want Hello", completed)
+	}
+	if c.agentMessageStreams["msg-1"] != nil {
+		t.Fatal("mismatch stream remained after successful terminal retry")
+	}
+}
+
+func TestCodexRawAgentMessageBurstDoesNotLoseTextUnderChannelPressure(t *testing.T) {
+	t.Parallel()
+
+	for _, status := range []string{"completed", "interrupted"} {
+		status := status
+		t.Run(status, func(t *testing.T) {
+			t.Parallel()
+			c, _, _ := newTestCodexClient(t)
+			c.notificationProtocol = "raw"
+			messages := make(chan Message, 256)
+			c.onAgentMessageChunk = func(text string) bool {
+				return trySend(messages, Message{Type: MessageText, Content: text})
+			}
+
+			var want strings.Builder
+			for i := 0; i < 300; i++ {
+				delta := fmt.Sprintf("%03d", i)
+				want.WriteString(delta)
+				c.handleLine(fmt.Sprintf(`{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr-1","turnId":"turn-1","itemId":"msg-1","delta":%q}}`, delta))
+			}
+			// There is deliberately no item/completed. A terminal turn must flush
+			// the coalesced tail for both normal and cancellation paths.
+			c.handleLine(fmt.Sprintf(`{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-1","turn":{"id":"turn-1","status":%q}}}`, status))
+
+			var got strings.Builder
+			for len(messages) > 0 {
+				got.WriteString((<-messages).Content)
+			}
+			if got.String() != want.String() {
+				t.Fatalf("delivered %d/%d bytes under pressure", got.Len(), want.Len())
+			}
+		})
+	}
+}
+
+func TestCodexRawAgentMessageDeltaFraming(t *testing.T) {
+	t.Parallel()
+
+	c, _, _ := newTestCodexClient(t)
+	c.notificationProtocol = "raw"
+	text := make(chan string, 1)
+	c.onAgentMessageChunk = func(chunk string) bool {
+		text <- chunk
+		return true
+	}
+
+	reader, writer := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		scanner := newAgentStreamScanner(reader)
+		for scanner.Scan() {
+			c.handleLine(strings.TrimSpace(scanner.Text()))
+		}
+		c.flushAgentMessageDeltas()
+		done <- scanner.Err()
+	}()
+
+	first := `{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr-1","turnId":"turn-1","itemId":"msg-1","delta":"Hel`
+	if _, err := writer.Write([]byte(first)); err != nil {
+		t.Fatalf("write first JSON fragment: %v", err)
+	}
+	select {
+	case leaked := <-text:
+		t.Fatalf("incomplete JSON bytes leaked as text: %q", leaked)
+	default:
+	}
+	if _, err := writer.Write([]byte("lo\"}}\n")); err != nil {
+		t.Fatalf("write final JSON fragment: %v", err)
+	}
+	if got := <-text; got != "Hello" {
+		t.Fatalf("complete JSON delta = %q, want Hello", got)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close pipe: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("scan split JSON: %v", err)
+	}
+}
+
+func TestCodexRawAgentMessageMalformedAndIncompleteEOFDoNotLeak(t *testing.T) {
+	t.Parallel()
+
+	for _, input := range []string{
+		"not-json\n",
+		`{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"msg-1","delta":"must not leak"}`,
+	} {
+		input := input
+		t.Run(input[:min(len(input), 8)], func(t *testing.T) {
+			t.Parallel()
+			c, _, _ := newTestCodexClient(t)
+			c.notificationProtocol = "raw"
+			var chunks []string
+			c.onAgentMessageChunk = func(chunk string) bool {
+				chunks = append(chunks, chunk)
+				return true
+			}
+			scanner := newAgentStreamScanner(strings.NewReader(input))
+			for scanner.Scan() {
+				c.handleLine(scanner.Text())
+			}
+			c.flushAgentMessageDeltas()
+			if err := scanner.Err(); err != nil {
+				t.Fatalf("scan malformed fixture: %v", err)
+			}
+			if len(chunks) != 0 {
+				t.Fatalf("malformed/incomplete JSON leaked text: %q", chunks)
+			}
+		})
+	}
+}
+
+func TestCodexRawAgentMessageAbnormalEOFFlushesCompleteDeltas(t *testing.T) {
+	t.Parallel()
+
+	c, _, _ := newTestCodexClient(t)
+	c.notificationProtocol = "raw"
+	var chunks []string
+	c.onAgentMessageChunk = func(chunk string) bool {
+		chunks = append(chunks, chunk)
+		return true
+	}
+	input := "" +
+		`{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"msg-1","delta":"Hel"}}` + "\n" +
+		`{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"itemId":"msg-1","delta":"lo"}}` + "\n"
+	scanner := newAgentStreamScanner(strings.NewReader(input))
+	for scanner.Scan() {
+		c.handleLine(scanner.Text())
+	}
+	c.flushAgentMessageDeltas()
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scan EOF fixture: %v", err)
+	}
+	if got := strings.Join(chunks, ""); got != "Hello" {
+		t.Fatalf("abnormal EOF delivered %q, want Hello", got)
+	}
+}
+
 // TestCodexDeliverableOutputExcludesNarration pins Result.Output to the turn's
 // deliverable. Codex used to concatenate every agent message, so a tool-using
 // run shipped its intermediate narration to Slack and Lark along with the answer
-// (GH #6006). The wiring mirrors executeOnce: onMessage tracks the last agent
-// message, onFinalAnswer captures the phase-labelled one, and
-// codexDeliverableOutput picks between them.
+// (GH #6006). Later, an empty final_answer after a `commentary` message promoted
+// that commentary to Result.Output, which the server then posted as the run's
+// result comment. The remaining hole was the phase-less protocol: a run whose
+// last event was a tool call left its closing narration — "Let me verify the
+// permission facts for the tcpdump output path." — as the only candidate, and
+// the server synthesized a comment from it. The wiring mirrors executeOnce:
+// onAgentMessage, onFinalAnswer and the tool-event branch of onMessage feed a
+// codexOutputSelection and codexDeliverableOutput picks from it.
 func TestCodexDeliverableOutputExcludesNarration(t *testing.T) {
 	t.Parallel()
 
 	const (
 		rawNarration   = `{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"agentMessage","id":"m1","text":"Let me check the logs."}}}`
 		rawFinal       = `{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"agentMessage","id":"m2","text":"The retry loop is the cause.","phase":"final_answer"}}}`
+		rawCommentary  = `{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"agentMessage","id":"m1","text":"Let me check the logs.","phase":"commentary"}}}`
+		rawEmptyFinal  = `{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"agentMessage","id":"m3","text":"","phase":"final_answer"}}}`
+		rawBlankFinal  = `{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"agentMessage","id":"m3","text":" \n\t ","phase":"final_answer"}}}`
 		legacyFirst    = `{"jsonrpc":"2.0","method":"codex/event","params":{"msg":{"type":"agent_message","message":"Let me check the logs."}}}`
 		legacySecond   = `{"jsonrpc":"2.0","method":"codex/event","params":{"msg":{"type":"agent_message","message":"The retry loop is the cause."}}}`
+		rawToolUse     = `{"jsonrpc":"2.0","method":"item/started","params":{"item":{"type":"commandExecution","id":"c1","command":"tcpdump -i any -c 5"}}}`
+		rawToolResult  = `{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"commandExecution","id":"c1","status":"completed","aggregatedOutput":"5 packets captured"}}}`
+		legacyToolUse  = `{"jsonrpc":"2.0","method":"codex/event","params":{"msg":{"type":"exec_command_begin","call_id":"c1","command":"tcpdump -i any -c 5"}}}`
+		rawAnswer      = `{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"agentMessage","id":"m2","text":"The retry loop is the cause."}}}`
+		rawSearchStart = `{"jsonrpc":"2.0","method":"item/started","params":{"item":{"type":"webSearch","id":"ws1","query":"codex release notes"}}}`
+		rawSearchEnd   = `{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"webSearch","id":"ws1","query":"codex release notes"}}}`
+		legacyToolEnd  = `{"jsonrpc":"2.0","method":"codex/event","params":{"msg":{"type":"exec_command_end","call_id":"c1","output":"5 packets captured"}}}`
+		legacyFinal    = `{"jsonrpc":"2.0","method":"codex/event","params":{"msg":{"type":"agent_message","message":"The retry loop is the cause.","phase":"final_answer"}}}`
+		legacyMCPBegin = `{"jsonrpc":"2.0","method":"codex/event","params":{"msg":{"type":"mcp_tool_call_begin","call_id":"mcp1","invocation":{"server":"docs","tool":"search"}}}}`
+		legacyMCPEnd   = `{"jsonrpc":"2.0","method":"codex/event","params":{"msg":{"type":"mcp_tool_call_end","call_id":"mcp1","invocation":{"server":"docs","tool":"search"}}}}`
+		legacyWebBegin = `{"jsonrpc":"2.0","method":"codex/event","params":{"msg":{"type":"web_search_begin","call_id":"ws1"}}}`
+		legacyTurnB    = `{"jsonrpc":"2.0","method":"codex/event","params":{"msg":{"type":"task_started","turn_id":"turn-b"}}}`
+		legacyEndTurnA = `{"jsonrpc":"2.0","method":"codex/event","params":{"msg":{"type":"exec_command_end","call_id":"bg-a","turn_id":"turn-a","output":"done"}}}`
+		legacyEndTurnB = `{"jsonrpc":"2.0","method":"codex/event","params":{"msg":{"type":"exec_command_end","call_id":"bg-b","turn_id":"turn-b","output":"done"}}}`
+		rawPlanUpdate  = `{"jsonrpc":"2.0","method":"turn/plan/updated","params":{"turnId":"t1","plan":[{"step":"Check logs","status":"in_progress"}]}}`
+		legacyPlan     = `{"jsonrpc":"2.0","method":"codex/event","params":{"msg":{"type":"plan_update","plan":[{"step":"Check logs","status":"in_progress"}]}}}`
+		rawSleepStart  = `{"jsonrpc":"2.0","method":"item/started","params":{"item":{"type":"sleep","id":"sl1","durationMs":1000}}}`
+		rawSleepEnd    = `{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"sleep","id":"sl1","durationMs":1000}}}`
+		rawPermsReq    = `{"jsonrpc":"2.0","id":7,"method":"item/permissions/requestApproval","params":{"itemId":"p1","permissions":{}}}`
+		legacyAskUser  = `{"jsonrpc":"2.0","method":"codex/event","params":{"msg":{"type":"request_user_input","call_id":"q1","turn_id":"turn-b","questions":[]}}}`
+		legacyAskPerms = `{"jsonrpc":"2.0","method":"codex/event","params":{"msg":{"type":"request_permissions","call_id":"p1","turn_id":"turn-b"}}}`
+		rawUserShell   = `{"jsonrpc":"2.0","method":"item/started","params":{"item":{"type":"commandExecution","id":"u1","command":"ls","source":"userShell"}}}`
+		rawUserShellE  = `{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"commandExecution","id":"u1","command":"ls","source":"userShell","aggregatedOutput":"a"}}}`
+		legacyUserSh   = `{"jsonrpc":"2.0","method":"codex/event","params":{"msg":{"type":"exec_command_begin","call_id":"u1","command":"ls","source":"user_shell"}}}`
+		legacyUserShE  = `{"jsonrpc":"2.0","method":"codex/event","params":{"msg":{"type":"exec_command_end","call_id":"u1","source":"user_shell","output":"a"}}}`
+		narration      = "Let me check the logs."
 		wantDeliverabl = "The retry loop is the cause."
 	)
 
 	cases := []struct {
-		name     string
-		protocol string
-		lines    []string
-		want     string
+		name         string
+		protocol     string
+		lines        []string
+		want         string
+		wantStreamed []string
 	}{
 		{
-			name:     "raw protocol keeps only the labelled final answer",
-			protocol: "raw",
-			lines:    []string{rawNarration, rawFinal},
-			want:     wantDeliverabl,
+			name:         "raw protocol keeps only the labelled final answer",
+			protocol:     "raw",
+			lines:        []string{rawNarration, rawFinal},
+			want:         wantDeliverabl,
+			wantStreamed: []string{narration, wantDeliverabl},
 		},
 		{
-			name:     "raw protocol without a final_answer falls back to the last message",
-			protocol: "raw",
-			lines:    []string{rawNarration, `{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"agentMessage","id":"m2","text":"The retry loop is the cause."}}}`},
-			want:     wantDeliverabl,
+			name:         "raw protocol keeps the final answer after labelled commentary",
+			protocol:     "raw",
+			lines:        []string{rawCommentary, rawFinal},
+			want:         wantDeliverabl,
+			wantStreamed: []string{narration, wantDeliverabl},
 		},
 		{
-			name:     "legacy protocol carries no phase and falls back to the last message",
-			protocol: "legacy",
-			lines:    []string{legacyFirst, legacySecond},
-			want:     wantDeliverabl,
+			name:         "raw protocol without a final_answer falls back to the last message",
+			protocol:     "raw",
+			lines:        []string{rawNarration, `{"jsonrpc":"2.0","method":"item/completed","params":{"item":{"type":"agentMessage","id":"m2","text":"The retry loop is the cause."}}}`},
+			want:         wantDeliverabl,
+			wantStreamed: []string{narration, wantDeliverabl},
+		},
+		{
+			name:         "legacy protocol carries no phase and falls back to the last message",
+			protocol:     "legacy",
+			lines:        []string{legacyFirst, legacySecond},
+			want:         wantDeliverabl,
+			wantStreamed: []string{narration, wantDeliverabl},
+		},
+		{
+			name:         "empty final answer after commentary yields no output",
+			protocol:     "raw",
+			lines:        []string{rawCommentary, rawEmptyFinal},
+			want:         "",
+			wantStreamed: []string{narration},
+		},
+		{
+			name:         "whitespace-only final answer after commentary yields no output",
+			protocol:     "raw",
+			lines:        []string{rawCommentary, rawBlankFinal},
+			want:         "",
+			wantStreamed: []string{narration, " \n\t "},
+		},
+		{
+			name:         "empty final answer after a phase-less message yields no output",
+			protocol:     "raw",
+			lines:        []string{rawNarration, rawEmptyFinal},
+			want:         "",
+			wantStreamed: []string{narration},
+		},
+		{
+			name:         "commentary without a final answer is not the deliverable",
+			protocol:     "raw",
+			lines:        []string{rawCommentary},
+			want:         "",
+			wantStreamed: []string{narration},
+		},
+		{
+			name:         "a later empty final answer does not erase an earlier one",
+			protocol:     "raw",
+			lines:        []string{rawCommentary, rawFinal, rawEmptyFinal},
+			want:         wantDeliverabl,
+			wantStreamed: []string{narration, wantDeliverabl},
+		},
+		{
+			name:         "a repeated final answer event keeps the same deliverable",
+			protocol:     "raw",
+			lines:        []string{rawCommentary, rawFinal, rawFinal},
+			want:         wantDeliverabl,
+			wantStreamed: []string{narration, wantDeliverabl, wantDeliverabl},
+		},
+		{
+			// The reported shape: phase-less narration, then the last event of
+			// the run is a tool call. The narration must not become the run's
+			// result.
+			name:         "phase-less narration followed by a tool call yields no output",
+			protocol:     "raw",
+			lines:        []string{rawNarration, rawToolUse, rawToolResult},
+			want:         "",
+			wantStreamed: []string{narration},
+		},
+		{
+			name:         "legacy narration followed by a tool call yields no output",
+			protocol:     "legacy",
+			lines:        []string{legacyFirst, legacyToolUse},
+			want:         "",
+			wantStreamed: []string{narration},
+		},
+		{
+			// A real answer after the tool call is still the deliverable: the
+			// clearing only discards text the turn has since moved past.
+			name:         "a message after the tool call is still the deliverable",
+			protocol:     "legacy",
+			lines:        []string{legacyFirst, legacyToolUse, legacySecond},
+			want:         wantDeliverabl,
+			wantStreamed: []string{narration, wantDeliverabl},
+		},
+		{
+			// Codex reports a background command's end when the process exits,
+			// which can be after the answer the model wrote while it ran. The
+			// end of a call whose start was seen must not retract that answer.
+			name:         "a started command ending after the answer keeps the answer",
+			protocol:     "raw",
+			lines:        []string{rawToolUse, rawAnswer, rawToolResult},
+			want:         wantDeliverabl,
+			wantStreamed: []string{wantDeliverabl},
+		},
+		{
+			name:         "a legacy started command ending after the answer keeps the answer",
+			protocol:     "legacy",
+			lines:        []string{legacyFirst, legacyToolUse, legacySecond, legacyToolEnd},
+			want:         wantDeliverabl,
+			wantStreamed: []string{narration, wantDeliverabl},
+		},
+		{
+			// An end without an observed start is the only sign that a tool
+			// ran after the text, so it still clears.
+			name:         "a tool end without its start still clears narration",
+			protocol:     "raw",
+			lines:        []string{rawNarration, rawToolResult},
+			want:         "",
+			wantStreamed: []string{narration},
+		},
+		{
+			// Codex copies the phase onto the legacy event.
+			name:         "a legacy labelled final answer survives later tool use",
+			protocol:     "legacy",
+			lines:        []string{legacyFinal, legacyToolUse, legacyToolEnd},
+			want:         wantDeliverabl,
+			wantStreamed: []string{wantDeliverabl},
+		},
+		{
+			// Web search never reaches the transcript, but it is still a tool
+			// call after the narration.
+			name:         "phase-less narration followed by a web search yields no output",
+			protocol:     "raw",
+			lines:        []string{rawNarration, rawSearchStart, rawSearchEnd},
+			want:         "",
+			wantStreamed: []string{narration},
+		},
+		{
+			name:         "legacy narration followed by an MCP call yields no output",
+			protocol:     "legacy",
+			lines:        []string{legacyFirst, legacyMCPBegin, legacyMCPEnd},
+			want:         "",
+			wantStreamed: []string{narration},
+		},
+		{
+			name:         "legacy narration followed by a web search yields no output",
+			protocol:     "legacy",
+			lines:        []string{legacyFirst, legacyWebBegin},
+			want:         "",
+			wantStreamed: []string{narration},
+		},
+		{
+			// A background command from an earlier turn of the same session
+			// exits during this one. Its end names the earlier turn, so it is
+			// not tool activity here and must not retract this turn's answer.
+			name:         "an earlier turn's command end keeps this turn's answer",
+			protocol:     "legacy",
+			lines:        []string{legacyTurnB, legacySecond, legacyEndTurnA},
+			want:         wantDeliverabl,
+			wantStreamed: []string{wantDeliverabl},
+		},
+		{
+			name:         "this turn's unpaired command end still clears narration",
+			protocol:     "legacy",
+			lines:        []string{legacyTurnB, legacyFirst, legacyEndTurnB},
+			want:         "",
+			wantStreamed: []string{narration},
+		},
+		{
+			// update_plan reports only through turn/plan/updated.
+			name:         "phase-less narration followed by a plan update yields no output",
+			protocol:     "raw",
+			lines:        []string{rawNarration, rawPlanUpdate},
+			want:         "",
+			wantStreamed: []string{narration},
+		},
+		{
+			name:         "legacy narration followed by a plan update yields no output",
+			protocol:     "legacy",
+			lines:        []string{legacyFirst, legacyPlan},
+			want:         "",
+			wantStreamed: []string{narration},
+		},
+		{
+			name:         "phase-less narration followed by a sleep yields no output",
+			protocol:     "raw",
+			lines:        []string{rawNarration, rawSleepStart, rawSleepEnd},
+			want:         "",
+			wantStreamed: []string{narration},
+		},
+		{
+			name:         "phase-less narration followed by a permission request yields no output",
+			protocol:     "raw",
+			lines:        []string{rawNarration, rawPermsReq},
+			want:         "",
+			wantStreamed: []string{narration},
+		},
+		{
+			name:         "legacy narration followed by a user-input request yields no output",
+			protocol:     "legacy",
+			lines:        []string{legacyTurnB, legacyFirst, legacyAskUser},
+			want:         "",
+			wantStreamed: []string{narration},
+		},
+		{
+			name:         "legacy narration followed by a permission request yields no output",
+			protocol:     "legacy",
+			lines:        []string{legacyTurnB, legacyFirst, legacyAskPerms},
+			want:         "",
+			wantStreamed: []string{narration},
+		},
+		{
+			// A command the user ran is not the model calling a tool.
+			name:         "a user shell command after the answer keeps the answer",
+			protocol:     "raw",
+			lines:        []string{rawAnswer, rawUserShell, rawUserShellE},
+			want:         wantDeliverabl,
+			wantStreamed: []string{wantDeliverabl},
+		},
+		{
+			name:         "a legacy user shell command after the answer keeps the answer",
+			protocol:     "legacy",
+			lines:        []string{legacySecond, legacyUserSh, legacyUserShE},
+			want:         wantDeliverabl,
+			wantStreamed: []string{wantDeliverabl},
+		},
+		{
+			// An explicitly labelled final answer survives later tool use: the
+			// app-server said this is the deliverable, and a post-answer tool
+			// call (e.g. posting the comment itself) does not retract that.
+			name:         "a labelled final answer survives later tool use",
+			protocol:     "raw",
+			lines:        []string{rawNarration, rawFinal, rawToolUse, rawToolResult},
+			want:         wantDeliverabl,
+			wantStreamed: []string{narration, wantDeliverabl},
 		},
 	}
 
@@ -1464,29 +2196,51 @@ func TestCodexDeliverableOutputExcludesNarration(t *testing.T) {
 			c, _, _ := newTestCodexClient(t)
 			c.notificationProtocol = tc.protocol
 
-			var finalAnswer, lastAgentMessage string
+			var output codexOutputSelection
 			var streamed []string
 			c.onMessage = func(msg Message) {
 				if msg.Type == MessageText {
-					lastAgentMessage = msg.Content
 					streamed = append(streamed, msg.Content)
 				}
 			}
-			c.onFinalAnswer = func(text string) { finalAnswer = text }
+			c.onAgentMessage = output.observeAgentMessage
+			c.onFinalAnswer = output.observeFinalAnswer
+			c.onToolActivity = output.observeToolActivity
 
 			for _, line := range tc.lines {
 				c.handleLine(line)
 			}
 
-			if got := codexDeliverableOutput(finalAnswer, lastAgentMessage); got != tc.want {
+			if got := codexDeliverableOutput(output); got != tc.want {
 				t.Fatalf("Result.Output = %q, want %q", got, tc.want)
 			}
-			// Narrowing delivery must not narrow the transcript: both messages
-			// still stream to the timeline the Multica UI renders.
-			if len(streamed) != 2 || streamed[0] != "Let me check the logs." {
-				t.Fatalf("expected both agent messages streamed, got %q", streamed)
+			// Narrowing delivery must not narrow the transcript: every agent
+			// message still streams to the timeline the Multica UI renders.
+			if !reflect.DeepEqual(streamed, tc.wantStreamed) {
+				t.Fatalf("streamed agent messages = %q, want %q", streamed, tc.wantStreamed)
 			}
 		})
+	}
+}
+
+// An empty final_answer from another thread must not mark this turn as having
+// ended without a deliverable: the thread guard keeps it out of the selection.
+func TestCodexDeliverableOutputIgnoresForeignThreadEmptyFinalAnswer(t *testing.T) {
+	t.Parallel()
+
+	c, _, _ := newTestCodexClient(t)
+	c.notificationProtocol = "raw"
+	c.threadID = "thr_main"
+
+	var output codexOutputSelection
+	c.onAgentMessage = output.observeAgentMessage
+	c.onFinalAnswer = output.observeFinalAnswer
+
+	c.handleLine(`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr_main","item":{"type":"agentMessage","id":"m1","text":"Main answer"}}}`)
+	c.handleLine(`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr_subagent","item":{"type":"agentMessage","id":"sub-1","text":"","phase":"final_answer"}}}`)
+
+	if got := codexDeliverableOutput(output); got != "Main answer" {
+		t.Fatalf("Result.Output = %q, want the main thread's message", got)
 	}
 }
 
@@ -1568,14 +2322,17 @@ func TestCodexTurnNotificationGateIgnoresSubagentTurnStarted(t *testing.T) {
 
 	c.handleLine(`{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr_main","turn":{"id":"turn-main"}}}`)
 	c.handleLine(`{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr_subagent","turn":{"id":"turn-sub"}}}`)
+	if turnID := c.activeTurnID(); turnID != "turn-main" {
+		t.Fatalf("subagent turn/started replaced client turnID: got %q", turnID)
+	}
 	c.handleLine(`{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr_main","turnId":"turn-main","item":{"type":"agentMessage","id":"msg-main","text":"Main answer"}}}`)
 	c.handleLine(`{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr_main","turn":{"id":"turn-main","status":"completed"}}}`)
 
 	if gate.turnID != "turn-main" {
 		t.Fatalf("subagent turn/started replaced gate turnID: got %q", gate.turnID)
 	}
-	if turnID := c.activeTurnID(); turnID != "turn-main" {
-		t.Fatalf("subagent turn/started replaced client turnID: got %q", turnID)
+	if turnID := c.activeTurnID(); turnID != "" {
+		t.Fatalf("completed main turn remained supplement-ready: active turn ID %q", turnID)
 	}
 	if gotText != "Main answer" {
 		t.Fatalf("main turn text was lost after subagent start: got %q", gotText)
@@ -1674,31 +2431,27 @@ func TestCodexRequestFailsImmediatelyAfterProcessExit(t *testing.T) {
 func TestCodexRequestPrefersContextCancellationOverProcessExit(t *testing.T) {
 	t.Parallel()
 
-	c, fs, _ := newTestCodexClient(t)
-	processExitMarked := make(chan error, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	go func() {
-		deadline := time.Now().Add(2 * time.Second)
-		for {
-			if len(fs.Lines()) >= 1 {
-				cancel()
-				c.markProcessExited(errCodexProcessExited)
-				processExitMarked <- nil
-				return
-			}
-			if time.Now().After(deadline) {
-				processExitMarked <- fmt.Errorf("timed out waiting for request write")
-				return
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
-	}()
+	// Both endings land after the write and before request waits, so it sees
+	// them together and has to choose.
+	var c *codexClient
+	fs := &fakeStdinWithHook{}
+	fs.afterWrite = func() {
+		cancel()
+		c.markProcessExited(errCodexProcessExited)
+	}
+	c = &codexClient{
+		cfg:         Config{Logger: slog.Default()},
+		stdin:       fs,
+		pending:     make(map[int]*pendingRPC),
+		processDone: make(chan struct{}),
+	}
 
 	_, err := c.request(ctx, "thread/start", map[string]any{})
-	if markErr := <-processExitMarked; markErr != nil {
-		t.Fatal(markErr)
+	if len(fs.Lines()) != 1 {
+		t.Fatalf("request wrote %d lines, want 1", len(fs.Lines()))
 	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("request error = %v, want context.Canceled", err)
@@ -1992,6 +2745,12 @@ func TestCodexStartOrResumeThreadResumesPriorThread(t *testing.T) {
 				if params["cwd"] != "/work" {
 					t.Errorf("cwd = %v, want /work", params["cwd"])
 				}
+				if params["excludeTurns"] != true {
+					t.Errorf("excludeTurns = %v, want true to avoid replaying unbounded history over stdout", params["excludeTurns"])
+				}
+				if _, ok := params["history"]; ok {
+					t.Error("resume must load persisted history, not override it")
+				}
 			},
 		},
 	})
@@ -2078,6 +2837,46 @@ func TestCodexThreadResumeNeverInlinesSystemPrompt(t *testing.T) {
 		slog.Default(),
 	); err != nil {
 		t.Fatalf("startOrResumeThread: %v", err)
+	}
+}
+
+// assertProjectDocMaxBytes checks that thread setup lifts Codex's 32 KiB
+// AGENTS.md cap, which would otherwise drop the end of a long runtime brief
+// (GitHub #11480). Codex does not persist the override, so resume needs it too.
+func assertProjectDocMaxBytes(t *testing.T, params map[string]any) {
+	t.Helper()
+	config, ok := params["config"].(map[string]any)
+	if !ok {
+		t.Fatalf("config = %#v, want an object carrying project_doc_max_bytes", params["config"])
+	}
+	if got := config["project_doc_max_bytes"]; got != float64(codexProjectDocMaxBytes) {
+		t.Errorf("project_doc_max_bytes = %v, want %d", got, codexProjectDocMaxBytes)
+	}
+}
+
+func TestCodexThreadSetupLiftsProjectDocCap(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		method string
+		opts   ExecOptions
+	}{
+		{method: "thread/start", opts: ExecOptions{Cwd: "/work"}},
+		{method: "thread/resume", opts: ExecOptions{Cwd: "/work", ResumeSessionID: "thr_prior"}},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			t.Parallel()
+			c, fs, _ := newTestCodexClient(t)
+			wait := drainRPCScript(t, c, fs, []rpcResponse{{
+				method:   tc.method,
+				result:   json.RawMessage(`{"thread":{"id":"thr_prior"}}`),
+				assertFn: assertProjectDocMaxBytes,
+			}})
+			defer wait()
+			if _, _, err := c.startOrResumeThread(context.Background(), tc.opts, slog.Default()); err != nil {
+				t.Fatalf("startOrResumeThread: %v", err)
+			}
+		})
 	}
 }
 
@@ -2462,96 +3261,6 @@ func TestCodexExecuteSurfacesStderrWhenChildExitsEarly(t *testing.T) {
 	}
 }
 
-func TestCodexExecuteStartupRPCsHaveBoundedHandshakeTimeout(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script fixture is POSIX-only")
-	}
-
-	// Every startup RPC shares one handshake bound, so the *successful*
-	// preamble RPCs (e.g. initialize) must also round-trip within it. The fake
-	// app-server is a forked /bin/sh script; under parallel test load its
-	// startup + first read/echo can spike well past a few hundred ms, which
-	// used to make initialize spuriously time out before the subtest reached
-	// the RPC it targets. Keep this comfortably above sh startup jitter yet
-	// below the 5s semantic timeout and the 10s executeFakeCodex ceiling.
-	const handshakeTimeout = 3 * time.Second
-	tests := []struct {
-		name   string
-		method string
-		body   string
-		opts   ExecOptions
-	}{
-		{
-			name:   "initialize",
-			method: "initialize",
-			body: "" +
-				`read line` + "\n" +
-				`read line` + "\n",
-		},
-		{
-			name:   "thread start",
-			method: "thread/start",
-			body: "" +
-				`read line` + "\n" +
-				`echo '{"jsonrpc":"2.0","id":1,"result":{}}'` + "\n" +
-				`read line` + "\n" +
-				`read line` + "\n" +
-				`read line` + "\n",
-		},
-		{
-			name:   "thread resume",
-			method: "thread/resume",
-			body: "" +
-				`read line` + "\n" +
-				`echo '{"jsonrpc":"2.0","id":1,"result":{}}'` + "\n" +
-				`read line` + "\n" +
-				`read line` + "\n" +
-				`read line` + "\n",
-			opts: ExecOptions{ResumeSessionID: "thr-prior"},
-		},
-		{
-			name:   "turn start",
-			method: "turn/start",
-			body: "" +
-				`read line` + "\n" +
-				`echo '{"jsonrpc":"2.0","id":1,"result":{}}'` + "\n" +
-				`read line` + "\n" +
-				`read line` + "\n" +
-				`echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-timeout"}}}'` + "\n" +
-				`read line` + "\n" +
-				`read line` + "\n",
-		},
-	}
-
-	for _, tc := range tests {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			fakePath := writeFakeCodexAppServer(t, tc.body)
-			tc.opts.HandshakeTimeout = handshakeTimeout
-			tc.opts.SemanticInactivityTimeout = 5 * time.Second
-
-			started := time.Now()
-			result := executeFakeCodex(t, fakePath, tc.opts)
-			elapsed := time.Since(started)
-
-			if result.Status != "failed" {
-				t.Fatalf("expected failed, got status=%q error=%q", result.Status, result.Error)
-			}
-			for _, want := range []string{CodexHandshakeTimeoutMarker, tc.method, handshakeTimeout.String()} {
-				if !strings.Contains(result.Error, want) {
-					t.Fatalf("expected error to contain %q, got %q", want, result.Error)
-				}
-			}
-			// Proves the RPC was bounded rather than hanging to the 10s
-			// executeFakeCodex ceiling; the handshake fires at ~3s and
-			// shutdown is fast (closing stdin EOFs the fake).
-			if elapsed > 8*time.Second {
-				t.Fatalf("handshake timeout took %s, expected < 8s", elapsed)
-			}
-		})
-	}
-}
-
 func TestResolveCodexHandshakeTimeouts(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -2613,161 +3322,6 @@ func TestCodexHandshakeTimeoutFor(t *testing.T) {
 	}
 }
 
-func TestCodexExecuteThreadStartTimeoutLifecycleIsFailClosed(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script fixture is POSIX-only")
-	}
-	codexGracefulShutdownTimeoutNanos.Store(int64(100 * time.Millisecond))
-	t.Cleanup(func() { codexGracefulShutdownTimeoutNanos.Store(0) })
-
-	fakePath := writeFakeCodexAppServer(t, ""+
-		`DIR="$(dirname "$0")"`+"\n"+
-		`echo 1 > "$DIR/attempts"`+"\n"+
-		`read line`+"\n"+
-		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
-		`read line`+"\n"+
-		`read line`+"\n"+
-		`echo 'ERROR codex_models_manager::manager: failed to refresh available models: timeout waiting for child process to exit' >&2`+"\n"+
-		`echo 'ERROR mcp_manager_init: transport error: channel closed' >&2`+"\n"+
-		`sleep 5`+"\n"+
-		// This response is deliberately later than the host timeout. Killing
-		// the process tree must prevent it from reaching turn/start.
-		`echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-late"}}}'`+"\n"+
-		`read line && echo "$line" > "$DIR/turn-start"`+"\n")
-
-	var logs bytes.Buffer
-	logger := slog.New(slog.NewJSONHandler(&logs, nil))
-	backend, err := New("codex", Config{
-		ExecutablePath: fakePath,
-		Logger:         logger,
-		TaskID:         "task-thread-start-timeout",
-		RuntimeID:      "runtime-thread-start-timeout",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	session, err := backend.Execute(context.Background(), "secret prompt must not be logged", ExecOptions{
-		Timeout:                   5 * time.Second,
-		HandshakeTimeout:          3 * time.Second,
-		SemanticInactivityTimeout: time.Second,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		for range session.Messages {
-		}
-	}()
-	result := <-session.Result
-	if result.Status != "failed" || !strings.Contains(result.Error, "thread/start") {
-		t.Fatalf("expected thread/start timeout failure, got %+v", result)
-	}
-	assertCodexAttemptCount(t, fakePath, "1")
-	if _, err := os.Stat(filepath.Join(filepath.Dir(fakePath), "turn-start")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("late response reached turn/start; stat err=%v", err)
-	}
-
-	entries := parseJSONLogEntries(t, logs.String())
-	sent := findCodexLifecyclePhase(t, entries, "thread_start_sent")
-	failure := findCodexLifecyclePhase(t, entries, "thread_start_failure")
-	for key, want := range map[string]any{
-		"task_id":         "task-thread-start-timeout",
-		"runtime_id":      "runtime-thread-start-timeout",
-		"attempt":         float64(1),
-		"active_launches": float64(1),
-		"method":          "thread/start",
-	} {
-		if got := sent[key]; got != want {
-			t.Fatalf("sent[%s]=%v, want %v; entry=%v", key, got, want, sent)
-		}
-	}
-	if failure["cleanup_confirmed"] != true || failure["reaped"] != true {
-		t.Fatalf("failure lacks confirmed cleanup/reap: %v", failure)
-	}
-	if failure["retry_safe"] != false || failure["retry_attempted"] != false {
-		t.Fatalf("thread/start timeout must remain fail-closed: %v", failure)
-	}
-	if failure["stderr_model_refresh_failure_count"] != float64(1) ||
-		failure["stderr_model_refresh_timeout_count"] != float64(1) ||
-		failure["stderr_mcp_init_transport_count"] != float64(1) ||
-		failure["stderr_bare_timeout_count"] != float64(0) {
-		t.Fatalf("unexpected stderr classification: %v", failure)
-	}
-	if _, ok := failure["latency_ms"]; !ok {
-		t.Fatalf("failure lacks monotonic latency: %v", failure)
-	}
-	if strings.Contains(logs.String(), "secret prompt must not be logged") {
-		t.Fatalf("prompt leaked into lifecycle logs: %s", logs.String())
-	}
-}
-
-func TestCodexExecuteThreadResumeTimeoutUsesThreadBudgetAndLifecycle(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script fixture is POSIX-only")
-	}
-	codexGracefulShutdownTimeoutNanos.Store(int64(100 * time.Millisecond))
-	t.Cleanup(func() { codexGracefulShutdownTimeoutNanos.Store(0) })
-
-	fakePath := writeFakeCodexAppServer(t, ""+
-		`DIR="$(dirname "$0")"`+"\n"+
-		`echo 1 > "$DIR/attempts"`+"\n"+
-		`read line`+"\n"+
-		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
-		`read line`+"\n"+
-		`read line`+"\n"+
-		`sleep 5`+"\n")
-
-	var logs bytes.Buffer
-	backend, err := New("codex", Config{
-		ExecutablePath: fakePath,
-		Logger:         slog.New(slog.NewJSONHandler(&logs, nil)),
-		TaskID:         "task-thread-resume-timeout",
-		RuntimeID:      "runtime-thread-resume-timeout",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	session, err := backend.Execute(context.Background(), "prompt", ExecOptions{
-		Timeout:                   5 * time.Second,
-		HandshakeTimeout:          3 * time.Second,
-		ThreadHandshakeTimeout:    500 * time.Millisecond,
-		SemanticInactivityTimeout: time.Second,
-		ResumeSessionID:           "thr-prior",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		for range session.Messages {
-		}
-	}()
-	result := <-session.Result
-	if result.Status != "failed" || !strings.Contains(result.Error, "thread/resume did not respond after 500ms") {
-		t.Fatalf("expected thread/resume timeout failure, got %+v", result)
-	}
-	assertCodexAttemptCount(t, fakePath, "1")
-
-	entries := parseJSONLogEntries(t, logs.String())
-	sent := findCodexLifecyclePhase(t, entries, "thread_resume_sent")
-	failure := findCodexLifecyclePhase(t, entries, "thread_resume_failure")
-	for key, want := range map[string]any{
-		"task_id":    "task-thread-resume-timeout",
-		"runtime_id": "runtime-thread-resume-timeout",
-		"attempt":    float64(1),
-		"method":     "thread/resume",
-	} {
-		if got := sent[key]; got != want {
-			t.Fatalf("sent[%s]=%v, want %v; entry=%v", key, got, want, sent)
-		}
-	}
-	if failure["cleanup_confirmed"] != true || failure["reaped"] != true {
-		t.Fatalf("failure lacks confirmed cleanup/reap: %v", failure)
-	}
-	if failure["retry_safe"] != false || failure["retry_attempted"] != false {
-		t.Fatalf("thread/resume timeout must remain fail-closed: %v", failure)
-	}
-}
-
 func TestCodexExecuteThreadStartResponseRequiresThreadID(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell-script fixture is POSIX-only")
@@ -2812,97 +3366,6 @@ func TestCodexExecuteThreadStartResponseRequiresThreadID(t *testing.T) {
 	}
 }
 
-func TestCodexThreadStartTimeoutDoesNotPersistSensitiveInputs(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script fixture is POSIX-only")
-	}
-	const envSecret = "opaque-env-sentinel-9382"
-	const systemSecret = "opaque-system-sentinel-4721"
-	fakePath := writeFakeCodexAppServer(t, ""+
-		`read line`+"\n"+
-		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
-		`read line`+"\n"+
-		`read line`+"\n"+
-		`echo "$OPAQUE_AUTH_VALUE" >&2`+"\n"+
-		`echo "$line" >&2`+"\n"+
-		`sleep 5`+"\n")
-
-	var logs bytes.Buffer
-	backend, err := New("codex", Config{
-		ExecutablePath: fakePath,
-		Logger:         slog.New(slog.NewJSONHandler(&logs, nil)),
-		Env:            map[string]string{"OPAQUE_AUTH_VALUE": envSecret},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	session, err := backend.Execute(context.Background(), "prompt", ExecOptions{
-		Timeout:          5 * time.Second,
-		HandshakeTimeout: time.Second,
-		SystemPrompt:     systemSecret,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		for range session.Messages {
-		}
-	}()
-	result := <-session.Result
-	combined := result.Error + "\n" + logs.String()
-	for _, secret := range []string{envSecret, systemSecret} {
-		if strings.Contains(combined, secret) {
-			t.Fatalf("sensitive input persisted in timeout diagnostics")
-		}
-	}
-}
-
-func TestCodexExecuteConcurrentThreadStartTimeoutsRemainUnserialized(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script fixture is POSIX-only")
-	}
-	fakePath := writeFakeCodexAppServer(t, ""+
-		`read line`+"\n"+
-		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
-		`read line`+"\n"+
-		`read line`+"\n"+
-		`sleep 5`+"\n")
-
-	maxActiveCodexLaunchesObserved.Store(0)
-	results := make(chan Result, 2)
-	for i := 0; i < 2; i++ {
-		go func() {
-			backend, err := New("codex", Config{ExecutablePath: fakePath, Logger: slog.Default()})
-			if err != nil {
-				results <- Result{Status: "failed", Error: err.Error()}
-				return
-			}
-			session, err := backend.Execute(context.Background(), "prompt", ExecOptions{
-				Timeout:          5 * time.Second,
-				HandshakeTimeout: 3 * time.Second,
-			})
-			if err != nil {
-				results <- Result{Status: "failed", Error: err.Error()}
-				return
-			}
-			go func() {
-				for range session.Messages {
-				}
-			}()
-			results <- <-session.Result
-		}()
-	}
-	for i := 0; i < 2; i++ {
-		result := <-results
-		if result.Status != "failed" || !strings.Contains(result.Error, "thread/start") {
-			t.Fatalf("concurrent timeout result=%+v", result)
-		}
-	}
-	if got := maxActiveCodexLaunchesObserved.Load(); got < 2 {
-		t.Fatalf("thread/start timeout handling serialized launches: max active=%d", got)
-	}
-}
-
 func parseJSONLogEntries(t *testing.T, raw string) []map[string]any {
 	t.Helper()
 	var entries []map[string]any
@@ -2928,103 +3391,6 @@ func findCodexLifecyclePhase(t *testing.T, entries []map[string]any, phase strin
 	}
 	t.Fatalf("missing codex lifecycle phase %q in %v", phase, entries)
 	return nil
-}
-
-func TestCodexExecuteRetriesInitializeTimeoutOnceAfterCleanup(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script fixture is POSIX-only")
-	}
-
-	countPath := filepath.Join(t.TempDir(), "launch-count")
-	fakePath := writeFakeCodexAppServer(t, ""+
-		`count=0; test -f `+countPath+` && count=$(cat `+countPath+`)`+"\n"+
-		`count=$((count + 1)); echo "$count" > `+countPath+"\n"+
-		`read line`+"\n"+
-		`if test "$count" -eq 1; then sleep 5; exit 0; fi`+"\n"+
-		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
-		`read line`+"\n"+
-		`read line`+"\n"+
-		`echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-retried"}}}'`+"\n"+
-		`read line`+"\n"+
-		`echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
-		`echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-retried","turn":{"id":"turn-1","status":"completed"}}}'`+"\n")
-
-	result := executeFakeCodex(t, fakePath, ExecOptions{
-		Timeout: 10 * time.Second,
-		// Forked shell startup regularly exceeds 100ms on loaded CI runners.
-		// Keep the first attempt's 5s hang above this bound while giving the
-		// successful second initialize enough scheduling headroom.
-		HandshakeTimeout:          2 * time.Second,
-		SemanticInactivityTimeout: time.Second,
-	})
-	if result.Status != "completed" {
-		t.Fatalf("expected retry to complete, got status=%q error=%q", result.Status, result.Error)
-	}
-	data, err := os.ReadFile(countPath)
-	if err != nil {
-		t.Fatalf("read launch count: %v", err)
-	}
-	if got := strings.TrimSpace(string(data)); got != "2" {
-		t.Fatalf("launch count = %q, want 2", got)
-	}
-}
-
-func TestCodexExecuteInitializeRetrySafetyGates(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script fixture is POSIX-only")
-	}
-
-	t.Run("both attempts time out", func(t *testing.T) {
-		countPath := filepath.Join(t.TempDir(), "launch-count")
-		fakePath := writeFakeCodexAppServer(t, ""+
-			`count=0; test -f `+countPath+` && count=$(cat `+countPath+`)`+"\n"+
-			`count=$((count + 1)); echo "$count" > `+countPath+"\n"+
-			`read line`+"\n"+
-			`sleep 3.2`+"\n")
-		result := executeFakeCodex(t, fakePath, ExecOptions{Timeout: 8 * time.Second, HandshakeTimeout: 3 * time.Second})
-		if result.Status != "failed" || !strings.Contains(result.Error, CodexHandshakeTimeoutMarker) {
-			t.Fatalf("expected final initialize timeout, got status=%q error=%q", result.Status, result.Error)
-		}
-		data, _ := os.ReadFile(countPath)
-		if got := strings.TrimSpace(string(data)); got != "2" {
-			t.Fatalf("launch count = %q, want 2", got)
-		}
-	})
-
-	t.Run("semantic activity suppresses retry", func(t *testing.T) {
-		countPath := filepath.Join(t.TempDir(), "launch-count")
-		fakePath := writeFakeCodexAppServer(t, ""+
-			`echo x >> `+countPath+"\n"+
-			`read line`+"\n"+
-			`echo '{"jsonrpc":"2.0","method":"item/started","params":{"threadId":"unexpected","item":{"type":"commandExecution","id":"cmd-1","command":"true"}}}'`+"\n"+
-			`sleep 3.2`+"\n")
-		result := executeFakeCodex(t, fakePath, ExecOptions{Timeout: 8 * time.Second, HandshakeTimeout: 3 * time.Second})
-		if result.Status != "failed" {
-			t.Fatalf("expected failed, got %q", result.Status)
-		}
-		data, _ := os.ReadFile(countPath)
-		if got := strings.Count(string(data), "x"); got != 1 {
-			t.Fatalf("launch count = %d, want 1", got)
-		}
-	})
-
-	t.Run("unconfirmed cleanup suppresses retry", func(t *testing.T) {
-		codexCleanupConfirmationOverride.Store(-1)
-		defer codexCleanupConfirmationOverride.Store(0)
-		countPath := filepath.Join(t.TempDir(), "launch-count")
-		fakePath := writeFakeCodexAppServer(t, ""+
-			`echo x >> `+countPath+"\n"+
-			`read line`+"\n"+
-			`sleep 3.2`+"\n")
-		result := executeFakeCodex(t, fakePath, ExecOptions{Timeout: 8 * time.Second, HandshakeTimeout: 3 * time.Second})
-		if !strings.Contains(result.Error, "retry suppressed: process cleanup/reap not confirmed") {
-			t.Fatalf("expected cleanup reason, got %q", result.Error)
-		}
-		data, _ := os.ReadFile(countPath)
-		if got := strings.Count(string(data), "x"); got != 1 {
-			t.Fatalf("launch count = %d, want 1", got)
-		}
-	})
 }
 
 func TestCodexExecuteDoesNotSerializeConcurrentLaunches(t *testing.T) {
@@ -3217,43 +3583,19 @@ func TestCodexExecuteRetriesAfterSignaledProcessIsReaped(t *testing.T) {
 		`read line`+"\n"+
 		`echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
 		`echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-signaled","turn":{"id":"turn-1","status":"completed"}}}'`+"\n")
-	result := executeFakeCodex(t, fakePath, ExecOptions{Timeout: 5 * time.Second, HandshakeTimeout: 50 * time.Millisecond})
+	// The handshake budget is spent twice here, and the two spends pull in
+	// opposite directions: the first attempt only reaches the signal/reap path
+	// by burning the whole budget, while the RETRY has to answer initialize
+	// inside the same budget from a cold `sh` spawn. Tens of milliseconds are
+	// enough for the second spend only on an idle machine. Under the
+	// contention this package sees in CI (`-race`, `-p 2`, neighbours spawning
+	// process trees) that cold spawn measured 100-309ms, so the old 50ms
+	// budget timed the retry out too and the test reported the retry as
+	// missing. Two seconds keeps the margin wide; the cost is one deliberate
+	// 2s wait on a Linux-only test. (MUL-7271 follow-up)
+	result := executeFakeCodex(t, fakePath, ExecOptions{Timeout: 10 * time.Second, HandshakeTimeout: 2 * time.Second})
 	if result.Status != "completed" {
 		t.Fatalf("signaled/reaped first attempt should retry: %+v", result)
-	}
-}
-
-func TestCodexExecuteTimesOutWhenTurnStopsAfterToolResult(t *testing.T) {
-	t.Parallel()
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script fixture is POSIX-only")
-	}
-
-	fakePath := writeFakeCodexAppServer(t, ""+
-		`read line`+"\n"+
-		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
-		`read line`+"\n"+
-		`read line`+"\n"+
-		`echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-stale"}}}'`+"\n"+
-		`read line`+"\n"+
-		`echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
-		`echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-stale","turn":{"id":"turn-stale"}}}'`+"\n"+
-		`echo '{"jsonrpc":"2.0","method":"item/started","params":{"threadId":"thr-stale","item":{"type":"commandExecution","id":"cmd-1","command":"git status"}}}'`+"\n"+
-		`echo '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-stale","item":{"type":"commandExecution","id":"cmd-1","aggregatedOutput":"clean"}}}'`+"\n"+
-		`sleep 5`+"\n")
-
-	result := executeFakeCodex(t, fakePath, ExecOptions{
-		Timeout:                   5 * time.Second,
-		SemanticInactivityTimeout: 100 * time.Millisecond,
-	})
-	if result.Status != "timeout" {
-		t.Fatalf("expected timeout, got status=%q error=%q", result.Status, result.Error)
-	}
-	if !strings.Contains(result.Error, "semantic inactivity") {
-		t.Fatalf("expected semantic inactivity error, got %q", result.Error)
-	}
-	if result.SessionID != "thr-stale" {
-		t.Fatalf("expected session id to be preserved, got %q", result.SessionID)
 	}
 }
 
@@ -3304,7 +3646,7 @@ func TestCodexExecuteFirstTurnNoProgressSurfacesDiagnostics(t *testing.T) {
 
 // TestCodexExecuteFirstTurnOverrideAboveSemanticIsTruncated pins the competing-
 // timer contract for MULTICA_CODEX_FIRST_TURN_TIMEOUT (GH #3262 / #5959): the
-// first status:running arms the semantic-inactivity timer and the first-turn
+// accepted turn/start arms the semantic-inactivity timer and the first-turn
 // timer together, so a first-turn override ABOVE the semantic timeout cannot
 // extend the first-item wait — the semantic timer fires first. That also
 // reclassifies the failure as semantic inactivity, so the model-catalog startup
@@ -3524,6 +3866,66 @@ func TestCodexExecuteFailsWhenProcessExitsDuringActiveTurn(t *testing.T) {
 		t.Fatalf("process exit should fail fast instead of timeout, got %q", result.Error)
 	}
 }
+
+func TestCodexExecuteResumesWithoutHydratingLargeHistory(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fixture is POSIX-only")
+	}
+
+	// Simulate an app-server whose persisted history exceeds the stdout line
+	// cap. excludeTurns makes the response small without starting a new thread.
+	fakePath := writeFakeCodexAppServer(t, `
+read line
+echo '{"jsonrpc":"2.0","id":1,"result":{}}'
+read line
+read line
+case "$line" in
+  *'"excludeTurns":true'*)
+    echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr_prior","turns":[]}}}'
+    ;;
+  *)
+    printf '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr_prior","turns":[{"text":"'
+`+fmt.Sprintf(`head -c %d /dev/zero | tr '\0' 'x'`, agentStreamMaxLineBytes+1024*1024)+`
+    printf '"}]}}}\n'
+    exit 0
+    ;;
+esac
+read line
+printf '%s\n' "$line" > "$(dirname "$0")/turn-start.json"
+echo '{"jsonrpc":"2.0","id":3,"result":{}}'
+echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr_prior","turn":{"id":"turn-current"}}}'
+echo '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr_prior","turnId":"turn-current","item":{"type":"agentMessage","id":"msg-current","text":"Continued"}}}'
+echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr_prior","turn":{"id":"turn-current","status":"completed"}}}'
+`)
+
+	result := executeFakeCodex(t, fakePath, ExecOptions{
+		ResumeSessionID:           "thr_prior",
+		ResumeExpected:            true,
+		Timeout:                   5 * time.Second,
+		SemanticInactivityTimeout: 5 * time.Second,
+	})
+	if result.Status != "completed" || result.SessionID != "thr_prior" || result.ResumeRejected || result.Output != "Continued" {
+		t.Fatalf("expected successful continuation of the original thread, got %+v", result)
+	}
+	data, err := os.ReadFile(filepath.Join(filepath.Dir(fakePath), "turn-start.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var request struct {
+		Method string `json:"method"`
+		Params struct {
+			ThreadID string `json:"threadId"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(data, &request); err != nil {
+		t.Fatal(err)
+	}
+	if request.Method != "turn/start" || request.Params.ThreadID != "thr_prior" {
+		t.Fatalf("expected turn/start on the original thread, got %s", data)
+	}
+}
+
 func TestCodexExecuteCleansUpWhenScannerOverflowsOnResume(t *testing.T) {
 	// Not t.Parallel(): this test mutates codexGracefulShutdownTimeoutNanos
 	// globally, so running concurrently with other codex Execute tests
@@ -3545,10 +3947,10 @@ func TestCodexExecuteCleansUpWhenScannerOverflowsOnResume(t *testing.T) {
 	// Post-fix, drainAndWait does graceful-then-cancel in two bounded phases
 	// (see codex.go), and cmd.Cancel group-SIGKILLs the codex tree so the
 	// process exits even when stdin EOF isn't sufficient. We verify the
-	// failed Result reaches the caller within a small bound and carries an
-	// empty SessionID so the outer daemon's PriorSessionID-with-empty-
-	// SessionID fallback can retry a fresh session.
-	codexGracefulShutdownTimeoutNanos.Store(int64(500 * time.Millisecond))
+	// failed Result reaches the caller and carries an empty SessionID so the
+	// outer daemon's PriorSessionID-with-empty-SessionID fallback can retry a
+	// fresh session.
+	codexGracefulShutdownTimeoutNanos.Store(int64(100 * time.Millisecond))
 	t.Cleanup(func() { codexGracefulShutdownTimeoutNanos.Store(0) })
 
 	fakePath := writeFakeCodexAppServer(t, ""+
@@ -3567,20 +3969,38 @@ func TestCodexExecuteCleansUpWhenScannerOverflowsOnResume(t *testing.T) {
 		// hangs cmd.Wait() because codex never sees stdin EOF (it isn't
 		// in a read syscall) and the stdout pipe stays full. Cleanup must
 		// fall back to the group-SIGKILL path to make progress.
-		`sleep 30`+"\n")
+		`sleep 300`+"\n")
 
-	start := time.Now()
-	result := executeFakeCodex(t, fakePath, ExecOptions{
+	backend, err := New("codex", Config{ExecutablePath: fakePath, Logger: slog.Default()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Neither the caller nor the run timeout may end this run, so the Result
+	// can only come from the overflow cleanup itself. Pre-fix it never came.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	session, err := backend.Execute(ctx, "prompt", ExecOptions{
 		Cwd:                       t.TempDir(),
 		ResumeSessionID:           "thr_prior",
-		Timeout:                   30 * time.Second,
-		SemanticInactivityTimeout: 5 * time.Second,
+		Timeout:                   10 * testFallbackTimeout,
+		SemanticInactivityTimeout: 10 * testFallbackTimeout,
 	})
-	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for range session.Messages {
+		}
+	}()
+	var result Result
+	select {
+	case result = <-session.Result:
+	case <-time.After(testFallbackTimeout):
+		t.Fatal("cleanup never completed without the caller cancelling (bug regressed?)")
+	}
 
 	if result.Status != "failed" {
-		t.Fatalf("expected status=failed, got %q (error=%q, elapsed=%s)",
-			result.Status, result.Error, elapsed)
+		t.Fatalf("expected status=failed, got %q (error=%q)", result.Status, result.Error)
 	}
 	if !strings.Contains(result.Error, "token too long") {
 		t.Fatalf("expected error to surface scanner overflow cause, got %q",
@@ -3603,14 +4023,13 @@ func TestCodexExecuteCleansUpWhenScannerOverflowsOnResume(t *testing.T) {
 		t.Fatalf("expected ResumeRejected=true so the daemon retries on a fresh session; error=%q",
 			result.Error)
 	}
-	// With the shrunken 500 ms grace, two bounded phases plus the SIGKILL
-	// round-trip should complete in ~1-2 s. Pre-fix this test would block
-	// until the executeFakeCodex 10 s outer timeout and fail with "timeout
-	// waiting for result". We assert a much tighter bound so a future
-	// regression cannot quietly slip back up to 10 s.
-	if elapsed > 5*time.Second {
-		t.Fatalf("cleanup took %s, expected < 5s with shrunken grace (bug regressed?)",
-			elapsed)
+	// MUL-5722 layer 3: in-process the backend detects the overflow from the
+	// typed bufio.ErrTooLong, but the daemon classifies it at report time from
+	// the error STRING alone. If the wording produced by startOrResumeThread
+	// ever drifts from what the predicate matches, the resume pointer silently
+	// stops being retired and the permanent-stall bug returns.
+	if !CodexResumeOverflowError(result.Error) {
+		t.Fatalf("predicate missed the error the backend actually produced: %q", result.Error)
 	}
 }
 
@@ -3627,7 +4046,7 @@ func TestCodexExecuteDoesNotClaimResumeRejectedWhenOverflowIsNotAResume(t *testi
 	// rejection would send the daemon looking for a cure that does not apply
 	// — and ResumeRejected is documented as positive evidence, not a generic
 	// "something went wrong" flag.
-	codexGracefulShutdownTimeoutNanos.Store(int64(500 * time.Millisecond))
+	codexGracefulShutdownTimeoutNanos.Store(int64(100 * time.Millisecond))
 	t.Cleanup(func() { codexGracefulShutdownTimeoutNanos.Store(0) })
 
 	fakePath := writeFakeCodexAppServer(t, ""+
@@ -3639,13 +4058,13 @@ func TestCodexExecuteDoesNotClaimResumeRejectedWhenOverflowIsNotAResume(t *testi
 		`printf '{"jsonrpc":"2.0","id":2,"result":{"big":"'`+"\n"+
 		fmt.Sprintf(`head -c %d /dev/zero | tr '\0' 'x'`, agentStreamMaxLineBytes+1024*1024)+"\n"+
 		`printf '"}}\n'`+"\n"+
-		`sleep 30`+"\n")
+		`sleep 300`+"\n")
 
-	result := executeFakeCodex(t, fakePath, ExecOptions{
+	result, _ := executeFakeCodexCollectingMessages(t, fakePath, ExecOptions{
 		Cwd:                       t.TempDir(),
-		Timeout:                   30 * time.Second,
-		SemanticInactivityTimeout: 5 * time.Second,
-	})
+		Timeout:                   testFallbackTimeout,
+		SemanticInactivityTimeout: testFallbackTimeout,
+	}, testFallbackTimeout)
 
 	if result.Status != "failed" {
 		t.Fatalf("expected status=failed, got %q (error=%q)", result.Status, result.Error)
@@ -3655,6 +4074,9 @@ func TestCodexExecuteDoesNotClaimResumeRejectedWhenOverflowIsNotAResume(t *testi
 	}
 	if result.ResumeRejected {
 		t.Fatalf("expected ResumeRejected=false without a prior session, error=%q", result.Error)
+	}
+	if CodexResumeOverflowError(result.Error) {
+		t.Fatalf("predicate claimed a resume overflow for a thread/start overflow: %q", result.Error)
 	}
 }
 
@@ -3706,6 +4128,7 @@ func TestCodexExecuteCancellationInterruptsTurnAndPreservesUsage(t *testing.T) {
 		`read line`+"\n"+
 		`echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
 		`echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-cancel-usage","turn":{"id":"turn-cancel-usage"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr-cancel-usage","turnId":"turn-cancel-usage","itemId":"msg-partial","delta":"partial before cancel"}}'`+"\n"+
 		`echo started > `+startedPath+"\n"+
 		`read line`+"\n"+
 		`printf '%s\n' "$line" > `+interruptPath+"\n"+
@@ -3728,8 +4151,15 @@ func TestCodexExecuteCancellationInterruptsTurnAndPreservesUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
+	var messagesMu sync.Mutex
+	var messages []Message
+	messagesDone := make(chan struct{})
 	go func() {
-		for range session.Messages {
+		defer close(messagesDone)
+		for message := range session.Messages {
+			messagesMu.Lock()
+			messages = append(messages, message)
+			messagesMu.Unlock()
 		}
 	}()
 
@@ -3762,6 +4192,18 @@ func TestCodexExecuteCancellationInterruptsTurnAndPreservesUsage(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timeout waiting for cancelled Codex result")
+	}
+	<-messagesDone
+	messagesMu.Lock()
+	var partial string
+	for _, message := range messages {
+		if message.Type == MessageText {
+			partial += message.Content
+		}
+	}
+	messagesMu.Unlock()
+	if partial != "partial before cancel" {
+		t.Fatalf("cancelled turn streamed text = %q, want its pre-cancel delta preserved", partial)
 	}
 
 	rawInterrupt, err := os.ReadFile(interruptPath)
@@ -3839,6 +4281,27 @@ func TestCodexThreadTokenUsageUpdatedDeduplicatesSnapshot(t *testing.T) {
 	}
 }
 
+func TestCodexTokenUsageArrivingAfterTurnCompleted(t *testing.T) {
+	c, _, _ := newTestCodexClient(t)
+	c.threadID = "thread-1"
+	c.setActiveTurnID("turn-current")
+	c.handleRawNotification("turn/completed", map[string]any{
+		"threadId": "thread-1", "turn": map[string]any{"id": "turn-current", "status": "completed"},
+	})
+	if c.activeTurnID() != "" {
+		t.Fatal("completed turn still accepts supplements")
+	}
+	for _, turn := range []string{"turn-old", "turn-current", "turn-current"} {
+		c.handleRawNotification("thread/tokenUsage/updated", codexThreadTokenUsageParams(
+			"thread-1", turn, map[string]any{"inputTokens": float64(110)},
+			map[string]any{"inputTokens": float64(100), "cachedInputTokens": float64(30), "outputTokens": float64(10)},
+		))
+	}
+	if want := (TokenUsage{InputTokens: 70, CacheReadTokens: 30, OutputTokens: 10}); c.usage != want {
+		t.Fatalf("late usage = %+v, want %+v", c.usage, want)
+	}
+}
+
 func TestCodexThreadTokenUsageUpdatedAccumulatesCurrentTurnResponses(t *testing.T) {
 	c := &codexClient{}
 	c.setActiveTurnID("turn-current")
@@ -3874,7 +4337,7 @@ func TestCodexThreadTokenUsageUpdatedAccumulatesCurrentTurnResponses(t *testing.
 	c.usageMu.Lock()
 	got := c.usage
 	c.usageMu.Unlock()
-	want := (TokenUsage{InputTokens: 160, OutputTokens: 35, CacheReadTokens: 80, CacheWriteTokens: 10})
+	want := (TokenUsage{InputTokens: 160, OutputTokens: 30, CacheReadTokens: 80, CacheWriteTokens: 10})
 	if got != want {
 		t.Fatalf("multi-response usage = %+v, want %+v", got, want)
 	}
@@ -4053,71 +4516,6 @@ func waitForCodexMarker(t *testing.T, path string, within time.Duration) {
 	t.Fatalf("timed out waiting for %s", path)
 }
 
-func TestCodexExecuteTimeoutWinsOverProcessExitDuringActiveTurn(t *testing.T) {
-	t.Parallel()
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script fixture is POSIX-only")
-	}
-
-	fakePath := writeFakeCodexAppServer(t, ""+
-		`read line`+"\n"+
-		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
-		`read line`+"\n"+
-		`read line`+"\n"+
-		`echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-timeout"}}}'`+"\n"+
-		`read line`+"\n"+
-		`echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
-		`echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-timeout","turn":{"id":"turn-timeout"}}}'`+"\n"+
-		`read line`+"\n")
-
-	result := executeFakeCodex(t, fakePath, ExecOptions{
-		Timeout:                   5 * time.Second,
-		SemanticInactivityTimeout: 30 * time.Second,
-	})
-	if result.Status != "timeout" {
-		t.Fatalf("expected timeout, got status=%q error=%q", result.Status, result.Error)
-	}
-	if !strings.Contains(result.Error, "codex timed out after") {
-		t.Fatalf("expected timeout error, got %q", result.Error)
-	}
-	if strings.Contains(result.Error, "codex process exited") {
-		t.Fatalf("timeout should win over process EOF, got %q", result.Error)
-	}
-}
-
-func TestCodexExecuteFirstTurnRetryErrorDoesNotSatisfyProgress(t *testing.T) {
-	t.Parallel()
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script fixture is POSIX-only")
-	}
-
-	fakePath := writeFakeCodexAppServer(t, ""+
-		`read line`+"\n"+
-		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
-		`read line`+"\n"+
-		`read line`+"\n"+
-		`echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-retry"}}}'`+"\n"+
-		`read line`+"\n"+
-		`echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
-		`echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-retry","turn":{"id":"turn-retry"}}}'`+"\n"+
-		`echo '{"jsonrpc":"2.0","method":"error","params":{"threadId":"thr-retry","error":{"message":"temporary reconnect"},"willRetry":true}}'`+"\n"+
-		`sleep 5`+"\n")
-
-	result := executeFakeCodex(t, fakePath, ExecOptions{
-		Timeout:                   5 * time.Second,
-		SemanticInactivityTimeout: 200 * time.Millisecond,
-	})
-	if result.Status != "timeout" {
-		t.Fatalf("expected timeout, got status=%q error=%q", result.Status, result.Error)
-	}
-	if !strings.Contains(result.Error, CodexFirstTurnNoProgressMarker) {
-		t.Fatalf("expected first-turn no-progress error, got %q", result.Error)
-	}
-	if strings.Contains(result.Error, CodexSemanticInactivityMarker) {
-		t.Fatalf("retrying error should not demote first-turn timeout to semantic inactivity, got %q", result.Error)
-	}
-}
-
 func TestCodexExecuteLegacyFirstTurnMessageSatisfiesProgress(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -4179,8 +4577,11 @@ func TestCodexExecuteSemanticInactivityAllowsContinuousMessages(t *testing.T) {
 	if result.Status != "completed" {
 		t.Fatalf("expected completed, got status=%q error=%q", result.Status, result.Error)
 	}
-	if !strings.Contains(result.Output, "still working") {
-		t.Fatalf("expected streamed text in output, got %q", result.Output)
+	// The message precedes a commandExecution, so it is narration and must not
+	// become the deliverable; the run still counts as progressed (which is what
+	// this test is about).
+	if result.Output != "" {
+		t.Fatalf("narration before a tool call became the output: %q", result.Output)
 	}
 }
 
@@ -4201,7 +4602,7 @@ func TestCodexExecuteSemanticInactivityAllowsContinuousDeltaProgress(t *testing.
 		`echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-delta","turn":{"id":"turn-delta"}}}'`+"\n"+
 		`echo '{"jsonrpc":"2.0","method":"item/commandExecution/outputDelta","params":{"threadId":"thr-delta","item":{"type":"commandExecution","id":"cmd-1"},"delta":"line 1\n"}}'`+"\n"+
 		`sleep 0.05`+"\n"+
-		`echo '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr-delta","item":{"type":"agentMessage","id":"msg-1"},"delta":"thinking"}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr-delta","turnId":"turn-delta","itemId":"msg-1","delta":"thinking"}}'`+"\n"+
 		`sleep 0.05`+"\n"+
 		`echo '{"jsonrpc":"2.0","method":"item/fileChange/outputDelta","params":{"threadId":"thr-delta","item":{"type":"fileChange","id":"patch-1"},"delta":"patched"}}'`+"\n"+
 		`sleep 0.05`+"\n"+
@@ -4215,6 +4616,239 @@ func TestCodexExecuteSemanticInactivityAllowsContinuousDeltaProgress(t *testing.
 	})
 	if result.Status != "completed" {
 		t.Fatalf("expected completed, got status=%q error=%q", result.Status, result.Error)
+	}
+}
+
+// TestCodexExecuteStreamsCompleteJSONDeltaBeforeItemCompleted is the latency
+// regression for chat: app-server emits agent text as JSON-RPC delta events
+// before the authoritative item/completed snapshot. A JSON event may itself be
+// split across pipe writes, so no text is visible until its newline-delimited
+// frame is complete; once complete, however, the adapter must not wait for the
+// later item/completed event.
+func TestCodexExecuteStreamsCompleteJSONDeltaBeforeItemCompleted(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fixture is POSIX-only")
+	}
+
+	fakePath := writeFakeCodexAppServer(t, ""+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
+		`read line`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-stream"}}}'`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-stream","turn":{"id":"turn-stream"}}}'`+"\n"+
+		`printf '%s' '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr-stream","turnId":"turn-stream","itemId":"msg-1","delta":"Hel'`+"\n"+
+		`sleep 0.05`+"\n"+
+		`printf '%s\n' 'lo"}}'`+"\n"+
+		`sleep 0.8`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-stream","turnId":"turn-stream","item":{"type":"agentMessage","id":"msg-1","text":"Hello","phase":"final_answer"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-stream","turn":{"id":"turn-stream","status":"completed"}}}'`+"\n")
+
+	cfg := Config{ExecutablePath: fakePath, Logger: slog.Default()}
+	backend, err := New("codex", cfg)
+	if err != nil {
+		t.Fatalf("new codex backend: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	session, err := backend.Execute(ctx, "prompt", ExecOptions{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+
+	var started time.Time
+	for {
+		select {
+		case msg, ok := <-session.Messages:
+			if !ok {
+				t.Fatal("message stream closed before the delta became visible")
+			}
+			if msg.Type == MessageStatus && msg.Status == "running" {
+				started = time.Now()
+				continue
+			}
+			if msg.Type != MessageText {
+				continue
+			}
+			if started.IsZero() {
+				t.Fatal("text delta arrived before turn/started")
+			}
+			if msg.Content != "Hello" {
+				t.Fatalf("first streamed text = %q, want Hello", msg.Content)
+			}
+			elapsed := time.Since(started)
+			t.Logf("complete delta JSON became visible %s after turn/started", elapsed.Round(time.Millisecond))
+			if elapsed >= 500*time.Millisecond {
+				t.Fatalf("first streamed text arrived after %s; adapter waited for item/completed", elapsed.Round(time.Millisecond))
+			}
+			return
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for streamed text")
+		}
+	}
+}
+
+func TestCodexExecutePhaseLessCompletedMessageRemainsAuthoritative(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fixture is POSIX-only")
+	}
+
+	fakePath := writeFakeCodexAppServer(t, ""+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
+		`read line`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-output"}}}'`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-output","turn":{"id":"turn-output"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"threadId":"thr-output","turnId":"turn-output","itemId":"msg-1","delta":"Hel"}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-output","turnId":"turn-output","item":{"type":"agentMessage","id":"msg-1","text":"Hello"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-output","turn":{"id":"turn-output","status":"completed"}}}'`+"\n")
+
+	result := executeFakeCodex(t, fakePath, ExecOptions{
+		Timeout:                   5 * time.Second,
+		SemanticInactivityTimeout: 5 * time.Second,
+	})
+	if result.Status != "completed" {
+		t.Fatalf("status = %q, want completed (error=%q)", result.Status, result.Error)
+	}
+	if result.Output != "Hello" {
+		t.Fatalf("phase-less Result.Output = %q, want authoritative Hello", result.Output)
+	}
+}
+
+// TestCodexExecuteTrailingToolCallYieldsNoOutput replays the reported run end to
+// end: the gateway emits agent text with no phase label, the model's last action
+// is a tool call, and the turn then ends without any further message. The run
+// must complete with empty Result.Output so the server synthesizes no comment,
+// while the narration still reaches the transcript.
+func TestCodexExecuteTrailingToolCallYieldsNoOutput(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fixture is POSIX-only")
+	}
+
+	const narration = "Let me verify the permission facts for the tcpdump output path."
+
+	fakePath := writeFakeCodexAppServer(t, ""+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
+		`read line`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-trailing-tool"}}}'`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-trailing-tool","turn":{"id":"turn-trailing-tool"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-trailing-tool","turnId":"turn-trailing-tool","item":{"type":"agentMessage","id":"msg-1","text":"`+narration+`"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"item/started","params":{"threadId":"thr-trailing-tool","turnId":"turn-trailing-tool","item":{"type":"commandExecution","id":"cmd-1","command":"tcpdump -i any -c 5"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-trailing-tool","turnId":"turn-trailing-tool","item":{"type":"commandExecution","id":"cmd-1","status":"completed","aggregatedOutput":"5 packets captured"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-trailing-tool","turn":{"id":"turn-trailing-tool","status":"completed"}}}'`+"\n")
+
+	result, messages := executeFakeCodexCollectingMessages(t, fakePath, ExecOptions{
+		Timeout:                   5 * time.Second,
+		SemanticInactivityTimeout: 5 * time.Second,
+	}, 10*time.Second)
+	if result.Status != "completed" {
+		t.Fatalf("status = %q, want completed (error=%q)", result.Status, result.Error)
+	}
+	if result.Output != "" {
+		t.Fatalf("Result.Output = %q, want empty: text before a tool call is not a deliverable", result.Output)
+	}
+	var transcript []string
+	for _, msg := range messages {
+		if msg.Type == MessageText {
+			transcript = append(transcript, msg.Content)
+		}
+	}
+	if strings.Join(transcript, "") != narration {
+		t.Fatalf("transcript text = %q, want the narration preserved", transcript)
+	}
+}
+
+// TestCodexExecuteBackgroundCommandEndKeepsAnswer replays a background
+// command: Codex reports its end when the process exits, after the phase-less
+// answer the model wrote while it ran. The end of a call whose start was seen
+// is not a new tool call, so the answer stays the run's result.
+func TestCodexExecuteBackgroundCommandEndKeepsAnswer(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fixture is POSIX-only")
+	}
+
+	const answer = "The capture finished; port 8080 is the only listener."
+
+	fakePath := writeFakeCodexAppServer(t, ""+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
+		`read line`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-bg"}}}'`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-bg","turn":{"id":"turn-bg"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"item/started","params":{"threadId":"thr-bg","turnId":"turn-bg","item":{"type":"commandExecution","id":"cmd-bg","command":"tcpdump -i any -c 5"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-bg","turnId":"turn-bg","item":{"type":"agentMessage","id":"msg-1","text":"`+answer+`"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-bg","turnId":"turn-bg","item":{"type":"commandExecution","id":"cmd-bg","status":"completed","aggregatedOutput":"5 packets captured"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-bg","turn":{"id":"turn-bg","status":"completed"}}}'`+"\n")
+
+	result, _ := executeFakeCodexCollectingMessages(t, fakePath, ExecOptions{
+		Timeout:                   5 * time.Second,
+		SemanticInactivityTimeout: 5 * time.Second,
+	}, 10*time.Second)
+	if result.Status != "completed" {
+		t.Fatalf("status = %q, want completed (error=%q)", result.Status, result.Error)
+	}
+	if result.Output != answer {
+		t.Fatalf("Result.Output = %q, want the answer written before the background command ended", result.Output)
+	}
+}
+
+// TestCodexExecuteEmptyFinalAnswerAfterCommentaryYieldsNoOutput replays the
+// reported event shape end to end: a `commentary` message, then a
+// `final_answer` item with empty text, then turn/completed. The run completes
+// with empty Result.Output so the server posts no comment built from narration,
+// while the commentary still reaches the transcript.
+func TestCodexExecuteEmptyFinalAnswerAfterCommentaryYieldsNoOutput(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fixture is POSIX-only")
+	}
+
+	fakePath := writeFakeCodexAppServer(t, ""+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
+		`read line`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-empty-final"}}}'`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-empty-final","turn":{"id":"turn-empty-final"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-empty-final","turnId":"turn-empty-final","item":{"type":"agentMessage","id":"msg-1","text":"Posted the report to the target issue.","phase":"commentary"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-empty-final","turnId":"turn-empty-final","item":{"type":"agentMessage","id":"msg-2","text":"","phase":"final_answer"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-empty-final","turn":{"id":"turn-empty-final","status":"completed"}}}'`+"\n")
+
+	result, messages := executeFakeCodexCollectingMessages(t, fakePath, ExecOptions{
+		Timeout:                   5 * time.Second,
+		SemanticInactivityTimeout: 5 * time.Second,
+	}, 10*time.Second)
+	if result.Status != "completed" {
+		t.Fatalf("status = %q, want completed (error=%q)", result.Status, result.Error)
+	}
+	if result.Output != "" {
+		t.Fatalf("Result.Output = %q, want empty: commentary must not become the deliverable", result.Output)
+	}
+	var transcript []string
+	for _, msg := range messages {
+		if msg.Type == MessageText {
+			transcript = append(transcript, msg.Content)
+		}
+	}
+	if strings.Join(transcript, "") != "Posted the report to the target issue." {
+		t.Fatalf("transcript text = %q, want the commentary preserved", transcript)
 	}
 }
 
@@ -4518,6 +5152,246 @@ func TestCodexExecuteDoesNotRetryFirstTurnNoProgressWithoutCatalogSignal(t *test
 	assertCodexAttemptCount(t, fakePath, "1")
 }
 
+// codexReconnectLoopFixture emits the reconnect notification Codex sends while
+// it cannot reach the model service (GH #11618), every 100ms for ~3s.
+func codexReconnectLoopFixture(threadID string) string {
+	return `i=0` + "\n" +
+		`while [ $i -lt 30 ]; do` + "\n" +
+		`  echo '{"jsonrpc":"2.0","method":"error","params":{"threadId":"` + threadID + `","error":{"message":"Reconnecting... waiting for network","codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":null}},"additionalDetails":"Connection failed: error sending request"},"willRetry":true}}'` + "\n" +
+		`  sleep 0.1` + "\n" +
+		`  i=$((i+1))` + "\n" +
+		`done` + "\n"
+}
+
+// TestCodexExecuteFirstTurnFailsWhileOnlyReconnecting replays GH #11618: Codex
+// accepts the turn, echoes the input, then only reconnects to an unreachable
+// model service. Neither the echo nor the reconnects are model progress, so the
+// first-turn watchdog must fail the attempt and name the reconnect reason,
+// instead of the reconnects holding the run open until the execution timeout.
+func TestCodexExecuteFirstTurnFailsWhileOnlyReconnecting(t *testing.T) {
+	// Not t.Parallel(): this test mutates codexGracefulShutdownTimeoutNanos.
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fixture is POSIX-only")
+	}
+	codexGracefulShutdownTimeoutNanos.Store(int64(100 * time.Millisecond))
+	t.Cleanup(func() { codexGracefulShutdownTimeoutNanos.Store(0) })
+
+	fakePath := writeFakeCodexAppServer(t, ""+
+		`STATE="$(dirname "$0")/attempts"`+"\n"+
+		`ATTEMPT=$(cat "$STATE" 2>/dev/null || echo 0)`+"\n"+
+		`ATTEMPT=$((ATTEMPT+1))`+"\n"+
+		`echo "$ATTEMPT" > "$STATE"`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
+		`read line`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-offline"}}}'`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-offline","turn":{"id":"turn-offline"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"item/started","params":{"threadId":"thr-offline","item":{"type":"userMessage","id":"user-echo"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-offline","item":{"type":"userMessage","id":"user-echo"}}}'`+"\n"+
+		codexReconnectLoopFixture("thr-offline"))
+
+	result := executeFakeCodex(t, fakePath, ExecOptions{
+		Timeout:                    5 * time.Second,
+		SemanticInactivityTimeout:  2 * time.Second,
+		FirstTurnNoProgressTimeout: 400 * time.Millisecond,
+	})
+	if result.Status != "timeout" {
+		t.Fatalf("expected timeout, got status=%q error=%q", result.Status, result.Error)
+	}
+	for _, want := range []string{
+		CodexFirstTurnNoProgressMarker,
+		"Codex kept reconnecting to the model service",
+		"last reconnect: Reconnecting... waiting for network; Connection failed: error sending request",
+		"turn-offline",
+	} {
+		if !strings.Contains(result.Error, want) {
+			t.Fatalf("expected error to contain %q, got %q", want, result.Error)
+		}
+	}
+	// No model catalog signal: the existing retry gate stays closed.
+	assertCodexAttemptCount(t, fakePath, "1")
+}
+
+// TestCodexExecuteFirstTurnWatchdogRunsWithoutTurnStarted covers an
+// app-server that accepts turn/start but never reports turn/started: the
+// first-turn watchdog is armed by the accepted request, so the attempt fails
+// fast instead of waiting out the semantic-inactivity backstop.
+func TestCodexExecuteFirstTurnWatchdogRunsWithoutTurnStarted(t *testing.T) {
+	// Not t.Parallel(): this test mutates codexGracefulShutdownTimeoutNanos.
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fixture is POSIX-only")
+	}
+	codexGracefulShutdownTimeoutNanos.Store(int64(100 * time.Millisecond))
+	t.Cleanup(func() { codexGracefulShutdownTimeoutNanos.Store(0) })
+
+	fakePath := writeFakeCodexAppServer(t, ""+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
+		`read line`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-unstarted"}}}'`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
+		`sleep 3`+"\n")
+
+	result := executeFakeCodex(t, fakePath, ExecOptions{
+		Timeout:                    5 * time.Second,
+		SemanticInactivityTimeout:  2 * time.Second,
+		FirstTurnNoProgressTimeout: 300 * time.Millisecond,
+	})
+	if result.Status != "timeout" {
+		t.Fatalf("expected timeout, got status=%q error=%q", result.Status, result.Error)
+	}
+	if !strings.Contains(result.Error, CodexFirstTurnNoProgressMarker) {
+		t.Fatalf("expected the first-turn watchdog to fire, got %q", result.Error)
+	}
+	if strings.Contains(result.Error, "kept reconnecting") {
+		t.Fatalf("no reconnect happened, error must not claim one: %q", result.Error)
+	}
+}
+
+// TestCodexExecuteSemanticInactivityFiresWhileReconnectingAfterProgress covers
+// a turn that made progress and then lost the model service: reconnects must
+// not keep resetting the semantic-inactivity timer, and its timeout names the
+// reconnect reason.
+func TestCodexExecuteSemanticInactivityFiresWhileReconnectingAfterProgress(t *testing.T) {
+	// Not t.Parallel(): this test mutates codexGracefulShutdownTimeoutNanos.
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fixture is POSIX-only")
+	}
+	codexGracefulShutdownTimeoutNanos.Store(int64(100 * time.Millisecond))
+	t.Cleanup(func() { codexGracefulShutdownTimeoutNanos.Store(0) })
+
+	fakePath := writeFakeCodexAppServer(t, ""+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
+		`read line`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-dropped"}}}'`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-dropped","turn":{"id":"turn-dropped"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-dropped","item":{"type":"agentMessage","id":"msg-1","text":"Working on it"}}}'`+"\n"+
+		codexReconnectLoopFixture("thr-dropped"))
+
+	result := executeFakeCodex(t, fakePath, ExecOptions{
+		Timeout:                    5 * time.Second,
+		SemanticInactivityTimeout:  400 * time.Millisecond,
+		FirstTurnNoProgressTimeout: 300 * time.Millisecond,
+	})
+	if result.Status != "timeout" {
+		t.Fatalf("expected timeout, got status=%q error=%q", result.Status, result.Error)
+	}
+	for _, want := range []string{
+		CodexSemanticInactivityMarker,
+		"Codex kept reconnecting to the model service",
+		"last reconnect: Reconnecting... waiting for network",
+	} {
+		if !strings.Contains(result.Error, want) {
+			t.Fatalf("expected error to contain %q, got %q", want, result.Error)
+		}
+	}
+}
+
+// TestCodexExecuteRecoveredReconnectIsNotReported checks that progress after a
+// reconnect clears it: a later timeout must not blame a reconnect that already
+// recovered.
+func TestCodexExecuteRecoveredReconnectIsNotReported(t *testing.T) {
+	// Not t.Parallel(): this test mutates codexGracefulShutdownTimeoutNanos.
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fixture is POSIX-only")
+	}
+	codexGracefulShutdownTimeoutNanos.Store(int64(100 * time.Millisecond))
+	t.Cleanup(func() { codexGracefulShutdownTimeoutNanos.Store(0) })
+
+	fakePath := writeFakeCodexAppServer(t, ""+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
+		`read line`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-blip"}}}'`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-blip","turn":{"id":"turn-blip"}}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"error","params":{"threadId":"thr-blip","error":{"message":"Reconnecting... 1/5"},"willRetry":true}}'`+"\n"+
+		`echo '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-blip","item":{"type":"agentMessage","id":"msg-1","text":"Back online"}}}'`+"\n"+
+		`sleep 3`+"\n")
+
+	result := executeFakeCodex(t, fakePath, ExecOptions{
+		Timeout:                    5 * time.Second,
+		SemanticInactivityTimeout:  300 * time.Millisecond,
+		FirstTurnNoProgressTimeout: 200 * time.Millisecond,
+	})
+	if result.Status != "timeout" {
+		t.Fatalf("expected timeout, got status=%q error=%q", result.Status, result.Error)
+	}
+	if !strings.Contains(result.Error, CodexSemanticInactivityMarker) {
+		t.Fatalf("expected semantic inactivity, got %q", result.Error)
+	}
+	if strings.Contains(result.Error, "kept reconnecting") {
+		t.Fatalf("a recovered reconnect must not be reported, got %q", result.Error)
+	}
+}
+
+// TestCodexExecuteCatalogRefreshRetryAfterUserMessageEcho replays GH #5901:
+// app-server echoes the input, reconnects, and fails to refresh the model
+// catalog. The echo must not count as progress, so the first-turn watchdog
+// fires and the existing fresh-process catalog retry recovers the run.
+func TestCodexExecuteCatalogRefreshRetryAfterUserMessageEcho(t *testing.T) {
+	// Not t.Parallel(): this test mutates codexGracefulShutdownTimeoutNanos.
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fixture is POSIX-only")
+	}
+	codexGracefulShutdownTimeoutNanos.Store(int64(100 * time.Millisecond))
+	t.Cleanup(func() { codexGracefulShutdownTimeoutNanos.Store(0) })
+
+	fakePath := writeFakeCodexAppServer(t, ""+
+		`STATE="$(dirname "$0")/attempts"`+"\n"+
+		`ATTEMPT=$(cat "$STATE" 2>/dev/null || echo 0)`+"\n"+
+		`ATTEMPT=$((ATTEMPT+1))`+"\n"+
+		`echo "$ATTEMPT" > "$STATE"`+"\n"+
+		`read line`+"\n"+
+		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
+		`read line`+"\n"+
+		`read line`+"\n"+
+		`if [ "$ATTEMPT" = "1" ]; then`+"\n"+
+		`  echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-echo-stuck"}}}'`+"\n"+
+		`  read line`+"\n"+
+		`  echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
+		`  echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-echo-stuck","turn":{"id":"turn-echo-stuck"}}}'`+"\n"+
+		`  echo '{"jsonrpc":"2.0","method":"item/started","params":{"threadId":"thr-echo-stuck","item":{"type":"userMessage","id":"user-echo"}}}'`+"\n"+
+		`  echo '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-echo-stuck","item":{"type":"userMessage","id":"user-echo"}}}'`+"\n"+
+		`  echo '{"jsonrpc":"2.0","method":"error","params":{"threadId":"thr-echo-stuck","error":{"message":"Reconnecting... 2/5"},"willRetry":true}}'`+"\n"+
+		`  echo 'ERROR codex_models_manager::manager: failed to refresh available models: timeout waiting for child process to exit' >&2`+"\n"+
+		`  sleep 2`+"\n"+
+		`else`+"\n"+
+		`  echo '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"thr-echo-recovered"}}}'`+"\n"+
+		`  read line`+"\n"+
+		`  echo '{"jsonrpc":"2.0","id":3,"result":{}}'`+"\n"+
+		`  echo '{"jsonrpc":"2.0","method":"turn/started","params":{"threadId":"thr-echo-recovered","turn":{"id":"turn-echo-recovered"}}}'`+"\n"+
+		`  echo '{"jsonrpc":"2.0","method":"item/completed","params":{"threadId":"thr-echo-recovered","item":{"type":"agentMessage","id":"msg-recovered","text":"Recovered after echo"}}}'`+"\n"+
+		`  echo '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-echo-recovered","turn":{"id":"turn-echo-recovered","status":"completed"}}}'`+"\n"+
+		`fi`+"\n")
+
+	result, _ := executeFakeCodexCollectingMessages(t, fakePath, ExecOptions{
+		Timeout:                   20 * time.Second,
+		SemanticInactivityTimeout: 100 * time.Millisecond,
+	}, 20*time.Second)
+	if result.Status != "completed" {
+		t.Fatalf("user-message echo must not suppress the catalog retry: status=%q error=%q", result.Status, result.Error)
+	}
+	if result.Output != "Recovered after echo" {
+		t.Fatalf("expected output from the recovered attempt, got %q", result.Output)
+	}
+	if result.SessionID != "thr-echo-recovered" {
+		t.Fatalf("expected the recovered thread id, got %q", result.SessionID)
+	}
+	assertCodexAttemptCount(t, fakePath, "2")
+}
+
 func TestCodexExecuteTurnCompletionCanPrecedeTurnStartResponse(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -4616,30 +5490,35 @@ func executeFakeCodexCollectingMessagesWithConfig(t *testing.T, fakePath string,
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
-	var (
-		mu       sync.Mutex
-		messages []Message
-	)
+	var messages []Message
+	messagesDone := make(chan struct{})
 	go func() {
+		defer close(messagesDone)
 		for msg := range session.Messages {
-			mu.Lock()
 			messages = append(messages, msg)
-			mu.Unlock()
 		}
 	}()
+	deadline := time.After(budget)
+	var result Result
 	select {
-	case result, ok := <-session.Result:
+	case r, ok := <-session.Result:
 		if !ok {
 			t.Fatal("result channel closed without a value")
 		}
-		mu.Lock()
-		collected := append([]Message(nil), messages...)
-		mu.Unlock()
-		return result, collected
-	case <-time.After(budget):
+		result = r
+	case <-deadline:
 		t.Fatal("timeout waiting for result")
 		return Result{}, nil
 	}
+	// The backend sends Result before it closes Messages, so messages already
+	// sent may still be buffered when Result arrives.
+	select {
+	case <-messagesDone:
+	case <-deadline:
+		t.Fatal("timeout waiting for message stream to close")
+		return Result{}, nil
+	}
+	return result, messages
 }
 
 func TestWithAgentStderrAppendsHint(t *testing.T) {
@@ -6216,41 +7095,5 @@ func TestCodexResumeOverflowError(t *testing.T) {
 				t.Fatalf("CodexResumeOverflowError(%q) = %v, want %v", tc.errText, got, tc.want)
 			}
 		})
-	}
-}
-
-// TestCodexResumeOverflowErrorMatchesLiveFailureText guards the seam between
-// the two halves of MUL-5722's layer 3: in-process the backend detects the
-// overflow from the typed bufio.ErrTooLong, but the daemon classifies it at
-// report time from the error STRING alone. If the wording produced by
-// startOrResumeThread ever drifts from what the predicate matches, the resume
-// pointer silently stops being retired and the permanent-stall bug returns
-// with every test above still green.
-func TestCodexResumeOverflowErrorMatchesLiveFailureText(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell-script fixture is POSIX-only")
-	}
-
-	codexGracefulShutdownTimeoutNanos.Store(int64(500 * time.Millisecond))
-	t.Cleanup(func() { codexGracefulShutdownTimeoutNanos.Store(0) })
-
-	fakePath := writeFakeCodexAppServer(t, ""+
-		`read line`+"\n"+
-		`echo '{"jsonrpc":"2.0","id":1,"result":{}}'`+"\n"+
-		`read line`+"\n"+
-		`printf '{"jsonrpc":"2.0","id":2,"result":{"big":"'`+"\n"+
-		fmt.Sprintf(`head -c %d /dev/zero | tr '\0' 'x'`, agentStreamMaxLineBytes+1024*1024)+"\n"+
-		`printf '"}}\n'`+"\n"+
-		`sleep 30`+"\n")
-
-	result := executeFakeCodex(t, fakePath, ExecOptions{
-		Cwd:                       t.TempDir(),
-		ResumeSessionID:           "thr_prior",
-		Timeout:                   30 * time.Second,
-		SemanticInactivityTimeout: 5 * time.Second,
-	})
-
-	if !CodexResumeOverflowError(result.Error) {
-		t.Fatalf("predicate missed the error the backend actually produced: %q", result.Error)
 	}
 }

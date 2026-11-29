@@ -124,7 +124,7 @@ func (h *Handler) resolveMikaAgent(w http.ResponseWriter, r *http.Request, works
 		WorkspaceID: wsUUID,
 		SystemKey:   pgtype.Text{String: service.MikaSystemKey, Valid: true},
 	}); err == nil {
-		return existing, false, true
+		return refuseArchivedMika(w, existing)
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusInternalServerError, "failed to look up the workspace agent")
 		return db.Agent{}, false, false
@@ -171,9 +171,29 @@ func (h *Handler) resolveMikaAgent(w http.ResponseWriter, r *http.Request, works
 		WorkspaceID: wsUUID,
 		SystemKey:   pgtype.Text{String: service.MikaSystemKey, Valid: true},
 	}); err == nil {
-		return existing, false, true
+		return refuseArchivedMika(w, existing)
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		writeError(w, http.StatusInternalServerError, "failed to look up the workspace agent")
+		return db.Agent{}, false, false
+	}
+
+	// Existing Mika requests return above without changing a binding. A new
+	// Mika must serialize authorization and INSERT with runtime revocation.
+	if _, err := qtx.LockWorkspaceForChatSessionCreate(r.Context(), wsUUID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "workspace not found")
+		} else {
+			writeError(w, http.StatusInternalServerError, "failed to lock workspace")
+		}
+		return db.Agent{}, false, false
+	}
+	runtime, err = qtx.LockAgentRuntimeForAccessChange(r.Context(), runtimeID)
+	if err != nil || runtime.WorkspaceID != wsUUID {
+		writeError(w, http.StatusBadRequest, "runtime not found in this workspace")
+		return db.Agent{}, false, false
+	}
+	if !canUseRuntimeForAgent(member, runtime) {
+		writeError(w, http.StatusForbidden, "you cannot bind an agent to this runtime")
 		return db.Agent{}, false, false
 	}
 
@@ -214,6 +234,17 @@ func (h *Handler) resolveMikaAgent(w http.ResponseWriter, r *http.Request, works
 		created, _ = h.Queries.GetAgent(r.Context(), created.ID)
 	}
 	return created, true, true
+}
+
+// refuseArchivedMika resolves an existing Mika row for resolveMikaAgent. An
+// archived Mika is a workspace's decision to stop using her: neither restore
+// her behind that decision nor provision a second one past it.
+func refuseArchivedMika(w http.ResponseWriter, existing db.Agent) (db.Agent, bool, bool) {
+	if existing.ArchivedAt.Valid {
+		writeError(w, http.StatusConflict, "Mika is archived in this workspace; restore her from the Agents page to use her again")
+		return db.Agent{}, false, false
+	}
+	return existing, false, true
 }
 
 func (h *Handler) writeMikaAgentResponse(w http.ResponseWriter, r *http.Request, agent db.Agent, workspaceID, userID, sessionTitle string, created bool) {
